@@ -1,0 +1,66 @@
+{
+  "id": "tui-auto-resume",
+  "name": "TUI Auto Resume",
+  "description": "Continue idle Codex, Claude Code and Antigravity sessions after quota resets.",
+  "version": "0.2.0",
+  "manifestVersion": 2,
+  "engines": { "orca": ">=1.4.259" },
+  "execution": "trusted-worker",
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "terminal:read" },
+    { "kind": "agent:launch" },
+    { "kind": "terminal:send" },
+    { "kind": "settings:own" },
+    { "kind": "storage:own" },
+    { "kind": "notifications:show" }
+  ],
+  "contributes": {
+    "events": [{ "on": "agent.status.changed" }, { "on": "workspace.changed" }],
+    "commands": [
+      { "id": "list", "title": "Show Pending Resumes" },
+      { "id": "clear", "title": "Cancel Pending Resumes" },
+      { "id": "toggle", "title": "Toggle TUI Auto Resume" }
+    ],
+    "statusBarItems": [{ "id": "queue", "command": "list", "text": "Auto Resume", "icon": "refresh" }],
+    "settings": [
+      { "key": "enabled", "title": "Enable auto resume", "type": "boolean", "default": true },
+      {
+        "key": "resumePrompt",
+        "title": "Continuation prompt",
+        "type": "string",
+        "default": "Continue from where you left off."
+      },
+      {
+        "key": "bufferSeconds",
+        "title": "Reset buffer in seconds",
+        "type": "integer",
+        "minimum": 0,
+        "default": 20
+      },
+      {
+        "key": "fallbackRetryMinutes",
+        "title": "Minutes to wait for an unknown reset",
+        "type": "integer",
+        "minimum": 1,
+        "default": 10
+      },
+      {
+        "key": "maxWaitMinutes",
+        "title": "Maximum wait in minutes",
+        "type": "integer",
+        "minimum": 1,
+        "default": 360
+      },
+      {
+        "key": "maxRetriesPerTerminal",
+        "title": "Retry limit per session",
+        "type": "integer",
+        "minimum": 0,
+        "default": 2
+      }
+    ]
+  }
+}

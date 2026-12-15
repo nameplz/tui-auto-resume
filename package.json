@@ -1,0 +1,12 @@
+{
+  "name": "tui-auto-resume",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit -p .",
+    "test": "orca plugin test . --json"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.19",
+    "typescript": "5.9.3"
+  }
+}
