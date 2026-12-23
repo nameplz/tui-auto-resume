@@ -1,5 +1,5 @@
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
-import { detect, provider } from './evidence'
+import { detect, provider, type DetectionSkip } from './evidence'
 import { randomUUID } from 'node:crypto'
 import { lookup, record, unavailable } from './quota'
 import {
@@ -122,6 +122,7 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
   const delivering = new Map<string, Delivery>()
   const latest = new Map<string, EventTime>()
   const budgets = new Map<string, Budget>()
+  const lastSkip = new Map<string, number>()
   let config = settings(await orca.settings.get())
   const saved = restore(await storage.get(key))
   const { consumed } = saved
@@ -300,8 +301,10 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
       if (current.kind === 'missing' && run.destination) continue
       if (current.kind !== 'idle' || !valid()) return
       if (original.kind === 'idle' && !sameStop(current.since, job.stateStartedAt)) return
-      const matches = (lines: string[]) =>
-        detect(agent, lines, job.createdAt)?.fingerprint === job.fingerprint
+      const matches = (lines: string[]) => {
+        const limit = detect(agent, lines, job.createdAt)
+        return typeof limit !== 'string' && limit.fingerprint === job.fingerprint
+      }
       if (!matches(await read(terminalId))) {
         if (run.destination) continue
         return
@@ -508,8 +511,17 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
           return
         lines = await read(terminalId)
       }
+      if (signal.aborted) return
       const limit = detect(agent, lines, createdAt)
-      if (!limit || signal.aborted) return
+      function skip(reason: DetectionSkip | 'quota_unconfirmed' | 'quota_available') {
+        const message = 'Resume skipped: ' + agent + ' ' + reason
+        const now = Date.now()
+        const last = lastSkip.get(message)
+        if (last !== undefined && now - last < 60_000) return
+        lastSkip.set(message, now)
+        orca.log(message)
+      }
+      if (typeof limit === 'string') return skip(limit)
       const local =
         (workspace.hostId === 'local' || workspace.hostId === null) &&
         !/^[\\/]{2}wsl[.$]/i.test(workspace.path)
@@ -518,12 +530,9 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
       const available = () => result.kind === 'verified-available' || result.kind === 'stale-available'
       if (!signal.aborted && limit.strong && available()) result = await query()
       await changes
-      if (
-        signal.aborted ||
-        (available() && limit.reset === null) ||
-        (result.kind !== 'verified-exhausted' && !limit.strong)
-      )
-        return
+      if (signal.aborted) return
+      if (available() && limit.reset === null) return skip('quota_available')
+      if (result.kind !== 'verified-exhausted' && !limit.strong) return skip('quota_unconfirmed')
       const reset =
         result.kind === 'verified-exhausted' && result.reset && result.reset > createdAt
           ? result.reset

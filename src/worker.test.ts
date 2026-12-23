@@ -1758,7 +1758,55 @@ const exhausted: Quota = { kind: 'verified-exhausted', reset: null }
 const available: Quota = { kind: 'verified-available' }
 
 type Screen = readonly [name: string, agent: string, lines: readonly string[]]
+const agentsFooter = '  ← for agents · ? for shortcuts'
+const warningsFooter = agentsFooter + '                 ⚠ 4 warnings · f2 to view'
+const modelStatus =
+  '  GPT-6.3 Astra medium · project · main · Context 23% used · 5h 73% left · weekly 75% left · Main [default]'
+const configuredIdle = ['', '› Ask Codex to do anything', modelStatus]
+const started = '• Started `/root/correctness`'
+
+for (const [reason, lines] of [
+  ['footer_unrecognized', [codexStop, '›', 'private-data']],
+  ['quoted_banner', ['• Started `/root/private-data` as an example:', codexStop, ...codexIdle]],
+  ['quota_unconfirmed', ['• private-data', '', codexStop, ...codexIdle]],
+] as const) {
+  test('logs only the provider and skip reason once for ' + reason, async () => {
+    const f = await setup()
+    f.lines(...lines)
+    await f.emit()
+    await f.emit()
+    const message = 'Resume skipped: codex ' + reason
+    assert.deepEqual(f.worker.logs, [message])
+    await tick(minute)
+    await f.emit()
+    assert.deepEqual(f.worker.logs, [message, message])
+    await tick(hour)
+    assert.deepEqual(f.sends(), [])
+  })
+}
+
 const genuine: Screen[] = [
+  ['Codex bare prompt and status', 'codex', [codexStop, '›', modelStatus, agentsFooter]],
+  ['Codex status and agents', 'codex', [codexStop, ...configuredIdle, agentsFooter]],
+  ['Codex padded status and agents', 'codex', [codexStop, ...codexIdle, agentsFooter]],
+  [
+    'Codex status and one warning',
+    'codex',
+    [codexStop, ...configuredIdle, agentsFooter + '                                   ⚠ 1 warning · f2 to view'],
+  ],
+  [
+    'Codex subagent with status and warnings',
+    'codex',
+    ['› go', '', started, codexStop, ...configuredIdle, warningsFooter],
+  ],
+  ['Codex agents footer', 'codex', [codexStop, '›', agentsFooter]],
+  ['Codex agents footer with warnings', 'codex', [codexStop, '›', '', warningsFooter]],
+  ['Codex subagent and warnings', 'codex', ['› go', '', started, codexStop, '', '›', '', warningsFooter]],
+  ...['Started', 'Interacted with', 'Completed', 'Interrupted'].map((action): Screen => [
+    'Codex subagent ' + action,
+    'codex',
+    ['• ' + action + ' `/root/correctness`', codexStop, ...codexIdle],
+  ]),
   ['Claude stop after a tool call', 'claude', [...claudeTool, claudeStop, ...claudeIdle]],
   [
     'Claude stop after a collapsed tool call',
@@ -1874,6 +1922,35 @@ for (const [name, agent, lines] of genuine) {
 
 const codexQuote = '  ' + banner + '. Try again at 4:00 PM.'
 const quoted: Screen[] = [
+  [
+    'Codex quoted block with status',
+    'codex',
+    ['• Example:', started, codexStop, ...configuredIdle, warningsFooter],
+  ],
+  ...['› typed', '› Ask Codex to do anything ', '$ echo', 'Allow command?'].map((input): Screen => [
+    'Codex non-idle prompt above status ' + input,
+    'codex',
+    [codexStop, input, modelStatus, agentsFooter],
+  ]),
+  ...[
+    '$ echo',
+    '› typed',
+    'Confirm?',
+    'gpt-6 · continue writing',
+    'gpt-6 · › typed',
+    'gpt-6 · Confirm?',
+    'gpt-6 · # shell',
+    'gpt-6 · > shell',
+    'gpt-6 · repo# echo',
+    'gpt-6 · C:\\work> dir',
+    '? for shortcuts',
+    '23% used',
+  ].map((line): Screen => ['Codex invalid status ' + line, 'codex', [codexStop, '›', line, warningsFooter]]),
+  ['Codex quoted status block', 'codex', ['• Example:', started, codexStop, ...codexIdle]],
+  ['Codex subagent prose', 'codex', [started + ' as an example:', codexStop, ...codexIdle]],
+  ['Codex pasted status', 'codex', ['› explain', '  ' + started, '  ' + codexStop, ...codexIdle]],
+  ['Codex subagent unmarked quote', 'codex', [started, codexQuote, ...codexIdle]],
+  ['Codex agents footer with input', 'codex', [codexStop, '›', agentsFooter + '  $ echo']],
   ['Codex prose', 'codex', ['› explain', '', '• The exact message is:', '', codexQuote, ...codexIdle]],
   [
     'Codex prose with a marker',
@@ -2011,6 +2088,7 @@ for (const [name, agent, lines] of quoted) {
 }
 
 const ambiguous: Screen[] = [
+  ['Codex separated status', 'codex', ['› explain', '', started, '', codexStop, '›', warningsFooter]],
   ['Codex', 'codex', ['› go', '', '• I will update the parser.', '', codexStop, ...codexIdle]],
   ['Claude', 'claude', ['❯ go', '', '⏺ I will update the parser.', '', claudeStop, ...claudeIdle]],
   ['Antigravity', 'antigravity', ['✦ Done.', '', '> go', '', 'Quota exhausted. Resets at 4pm', ...agyIdle]],
