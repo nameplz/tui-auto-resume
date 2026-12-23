@@ -72,6 +72,9 @@ const separator = /^[─━]{4,}$/
 const statusShell = /^[>─━]|[➜❯›]|[$#>](?:\s|$)|(?<!(?<![\w~/.-])[\d.]+)%(?:\s|$)/
 const statusQuestion =
   /\?(?:\s|$)|\by(?:es)?\/no?\b|(?<![\w/-])(?:allow|approve|confirm|deny|permit|press|proceed|trust)(?![\w/-])/i
+const codexAgentsFooter = /^← for agents · \? for shortcuts(?:\s+⚠ [1-9]\d* warnings? · f2 to view)?$/i
+const codexModelStatus =
+  /^(?:gpt-|codex-)[\w.-]+(?: [\w-]+)*\s+·\s+(?:[^$%➜]|\d% (?:context )?(?:left|used)(?!\w))+$/i
 
 type Layout = {
   prompt: string
@@ -86,7 +89,7 @@ const layouts: Record<Provider, Layout> = {
     prompt: '›',
     idle: /^›(?:\s*| (?:Ask Codex to do anything|Ask a follow-up question))$/,
     footer:
-      /^(?:← for agents · \? for shortcuts(?:\s+⚠ [1-9]\d* warnings? · f2 to view)?|\? for shortcuts(?:\s+\d+% (?:context left|left|used))?|(?:gpt-|codex-)[\w.-]+(?: [\w-]+)*\s+·\s+(?:[^$%➜]|\d% (?:context )?(?:left|used)(?!\w))+|\d+% (?:context left|left|used))$/i,
+      /^(?:\? for shortcuts(?:\s+\d+% (?:context left|left|used))?|\d+% (?:context left|left|used))$/i,
     error: /^■/,
     output: /^(?: {4}| {0,2}└ )/,
     tool: /^• (?:(?:Ran|Explored|Called|Searched|Viewed|Updated Plan|Waited|Interacted)\b[^]*\n *└ |(?:Edited|Added|Deleted) [^\n]*\(\+\d+ -\d+\)(?:\n|$))/,
@@ -123,7 +126,22 @@ function transcriptEnd(agent: Provider, lines: string[]): number | LayoutSkip {
   trim()
   if (!tail.length || tail.some((line) => !output?.test(line) && unsafe.test(line.trimStart())))
     return 'layout_unrecognized'
-  if (!footer.test(tail.pop()!.trimStart())) return 'footer_unrecognized'
+  const last = tail.pop()!.trimStart()
+  const agentsFooter = agent === 'codex' && codexAgentsFooter.test(last)
+  const modelFooter = agent === 'codex' && codexModelStatus.test(last)
+  if (!agentsFooter && !modelFooter && !footer.test(last)) return 'footer_unrecognized'
+  if (agentsFooter) {
+    const status = tail.at(-1)?.trimStart() ?? ''
+    if (codexModelStatus.test(status)) {
+      const prompt = tail.at(-2) || tail.at(-3)
+      const barePrompt = prompt?.trimEnd() === layouts.codex.prompt
+      if (barePrompt && !/\d% | · .+ · /.test(status)) return 'layout_unrecognized'
+      const fields = status.replace(/<[\w.-]+>/g, '')
+      if (unsafe.test(status) || statusShell.test(fields) || statusQuestion.test(status))
+        return 'layout_unrecognized'
+      tail.pop()
+    }
+  }
   if (agent === 'codex' && !tail.at(-1)) tail.pop()
   if (agent === 'claude' && !separator.test(tail.at(-1) ?? '') && separator.test(tail.at(-2) ?? '')) {
     const status = tail.pop()!.trimStart()
