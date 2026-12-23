@@ -1760,6 +1760,9 @@ const available: Quota = { kind: 'verified-available' }
 type Screen = readonly [name: string, agent: string, lines: readonly string[]]
 const agentsFooter = '  ← for agents · ? for shortcuts'
 const warningsFooter = agentsFooter + '                 ⚠ 4 warnings · f2 to view'
+const modelStatus =
+  '  GPT-6.3 Astra medium · project · main · Context 23% used · 5h 73% left · weekly 75% left · Main [default]'
+const configuredIdle = ['', '› Ask Codex to do anything', modelStatus]
 const started = '• Started `/root/correctness`'
 
 for (const [reason, lines] of [
@@ -1783,6 +1786,19 @@ for (const [reason, lines] of [
 }
 
 const genuine: Screen[] = [
+  ['Codex bare prompt and status', 'codex', [codexStop, '›', modelStatus, agentsFooter]],
+  ['Codex status and agents', 'codex', [codexStop, ...configuredIdle, agentsFooter]],
+  ['Codex padded status and agents', 'codex', [codexStop, ...codexIdle, agentsFooter]],
+  [
+    'Codex status and one warning',
+    'codex',
+    [codexStop, ...configuredIdle, agentsFooter + '                                   ⚠ 1 warning · f2 to view'],
+  ],
+  [
+    'Codex subagent with status and warnings',
+    'codex',
+    ['› go', '', started, codexStop, ...configuredIdle, warningsFooter],
+  ],
   ['Codex agents footer', 'codex', [codexStop, '›', agentsFooter]],
   ['Codex agents footer with warnings', 'codex', [codexStop, '›', '', warningsFooter]],
   ['Codex subagent and warnings', 'codex', ['› go', '', started, codexStop, '', '›', '', warningsFooter]],
@@ -1906,6 +1922,30 @@ for (const [name, agent, lines] of genuine) {
 
 const codexQuote = '  ' + banner + '. Try again at 4:00 PM.'
 const quoted: Screen[] = [
+  [
+    'Codex quoted block with status',
+    'codex',
+    ['• Example:', started, codexStop, ...configuredIdle, warningsFooter],
+  ],
+  ...['› typed', '› Ask Codex to do anything ', '$ echo', 'Allow command?'].map((input): Screen => [
+    'Codex non-idle prompt above status ' + input,
+    'codex',
+    [codexStop, input, modelStatus, agentsFooter],
+  ]),
+  ...[
+    '$ echo',
+    '› typed',
+    'Confirm?',
+    'gpt-6 · continue writing',
+    'gpt-6 · › typed',
+    'gpt-6 · Confirm?',
+    'gpt-6 · # shell',
+    'gpt-6 · > shell',
+    'gpt-6 · repo# echo',
+    'gpt-6 · C:\\work> dir',
+    '? for shortcuts',
+    '23% used',
+  ].map((line): Screen => ['Codex invalid status ' + line, 'codex', [codexStop, '›', line, warningsFooter]]),
   ['Codex quoted status block', 'codex', ['• Example:', started, codexStop, ...codexIdle]],
   ['Codex subagent prose', 'codex', [started + ' as an example:', codexStop, ...codexIdle]],
   ['Codex pasted status', 'codex', ['› explain', '  ' + started, '  ' + codexStop, ...codexIdle]],
