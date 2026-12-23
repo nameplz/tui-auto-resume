@@ -63,6 +63,7 @@ const banners = {
 }
 const codexOffer =
   /^you['’]ve hit your usage limit(?: for [\w.-]+\. switch to another model now,|\. (?:upgrade to (?:plus|pro)(?: to continue using codex)? \(https:\/\/chatgpt\.com\/explore\/(?:plus|pro)\),(?: visit https:\/\/chatgpt\.com\/settings\/usage to purchase more credits)?|visit https:\/\/chatgpt\.com\/settings\/usage to purchase more credits|to get more access now, send a request to your admin)) or$/i
+const codexSubagentStatus = /^• (?:Started|Interacted with|Completed|Interrupted) `\/root(?:\/[\w-]+)+`$/
 const summary = /^[✻✽✶✳✢·] \p{L}+ for (?:\d+[hms] ){0,2}\d+[hms](?: · done [\p{L}\d\s,:.]+)?$/iu
 const unsafe =
   /^(?:➜|[$%#](?:\s|$))|allow command|approve|do you (?:want|trust)|proceed\?|esc to (?:cancel|interrupt)|\[y\/n\]/i
@@ -85,7 +86,7 @@ const layouts: Record<Provider, Layout> = {
     prompt: '›',
     idle: /^›(?:\s*| (?:Ask Codex to do anything|Ask a follow-up question))$/,
     footer:
-      /^(?:\? for shortcuts(?:\s+\d+% (?:context left|left|used))?|(?:gpt-|codex-)[\w.-]+(?: [\w-]+)*\s+·\s+(?:[^$%➜]|\d% (?:context )?(?:left|used)(?!\w))+|\d+% (?:context left|left|used))$/i,
+      /^(?:← for agents · \? for shortcuts(?:\s+⚠ [1-9]\d* warnings? · f2 to view)?|\? for shortcuts(?:\s+\d+% (?:context left|left|used))?|(?:gpt-|codex-)[\w.-]+(?: [\w-]+)*\s+·\s+(?:[^$%➜]|\d% (?:context )?(?:left|used)(?!\w))+|\d+% (?:context left|left|used))$/i,
     error: /^■/,
     output: /^(?: {4}| {0,2}└ )/,
     tool: /^• (?:(?:Ran|Explored|Called|Searched|Viewed|Updated Plan|Waited|Interacted)\b[^]*\n *└ |(?:Edited|Added|Deleted) [^\n]*\(\+\d+ -\d+\)(?:\n|$))/,
@@ -108,27 +109,32 @@ const layouts: Record<Provider, Layout> = {
   },
 }
 
-function transcriptEnd(agent: Provider, lines: string[]) {
+type LayoutSkip = 'layout_unrecognized' | 'footer_unrecognized' | 'banner_unrecognized'
+export type DetectionSkip = LayoutSkip | 'quoted_banner'
+
+function transcriptEnd(agent: Provider, lines: string[]): number | LayoutSkip {
   const { idle, footer, output } = layouts[agent]
-  if (agent === 'codex' && lines.some((line) => /input disabled/i.test(line))) return
+  if (agent === 'codex' && lines.some((line) => /input disabled/i.test(line))) return 'layout_unrecognized'
   const tail = lines.slice(-12).map((line) => line.trimEnd())
   const offset = lines.length - tail.length
   function trim() {
     while (tail.length && !tail.at(-1)) tail.pop()
   }
   trim()
-  if (tail.some((line) => !output?.test(line) && unsafe.test(line.trimStart()))) return
-  if (!footer.test(tail.pop()?.trimStart() ?? '')) return
+  if (!tail.length || tail.some((line) => !output?.test(line) && unsafe.test(line.trimStart())))
+    return 'layout_unrecognized'
+  if (!footer.test(tail.pop()!.trimStart())) return 'footer_unrecognized'
   if (agent === 'codex' && !tail.at(-1)) tail.pop()
   if (agent === 'claude' && !separator.test(tail.at(-1) ?? '') && separator.test(tail.at(-2) ?? '')) {
     const status = tail.pop()!.trimStart()
-    if (!status || unsafe.test(status) || statusShell.test(status) || statusQuestion.test(status)) return
+    if (!status || unsafe.test(status) || statusShell.test(status) || statusQuestion.test(status))
+      return 'layout_unrecognized'
   }
   const frame = agent !== 'codex' && separator.test(tail.at(-1) ?? '') ? tail.pop() : undefined
   tail.pop()
   // Orca strips the padding from every row, so a space after a placeholder was typed.
-  if (!idle.test(lines[offset + tail.length] ?? '')) return
-  if (frame && tail.pop() !== frame) return
+  if (!idle.test(lines[offset + tail.length] ?? '')) return 'layout_unrecognized'
+  if (frame && tail.pop() !== frame) return 'layout_unrecognized'
   trim()
   if (agent === 'claude') {
     for (let n = 0; n < 3 && summary.test(tail.at(-1)?.trim() ?? ''); n++) {
@@ -136,7 +142,7 @@ function transcriptEnd(agent: Provider, lines: string[]) {
       trim()
     }
   }
-  if (tail.length) return offset + tail.length - 1
+  return tail.length ? offset + tail.length - 1 : 'banner_unrecognized'
 }
 
 function lastIndex(rows: string[], pattern: RegExp) {
@@ -152,6 +158,11 @@ function origin(agent: Provider, lines: string[], at: number): Origin {
   while (rows.length && !rows.at(-1)) rows.pop()
   if (!rows.length) return 'turn'
   const marked = error.test(lines[at]!)
+  if (agent === 'codex' && marked && !gap && codexSubagentStatus.test(rows.at(-1)!)) {
+    const previous = rows.at(-2)
+    if (!previous || previous.startsWith('› ') || codexSubagentStatus.test(previous)) return 'turn'
+    return 'quote'
+  }
   const flush = /^\S/.test(lines[at]!)
   const head = lastIndex(rows, /^[^\s└⎿]/)
   const block = rows.slice(Math.max(0, head))
@@ -181,16 +192,16 @@ function turn(agent: Provider, lines: string[], at: number) {
   return [rows[start], ...(end < 0 ? rest : rest.slice(0, end))].join('').replace(/\s/g, '')
 }
 
-export function detect(agent: Provider, lines: string[], now: number): Limit | undefined {
+export function detect(agent: Provider, lines: string[], now: number): Limit | DetectionSkip {
   const end = transcriptEnd(agent, lines)
-  if (end === undefined) return
+  if (typeof end === 'string') return end
   let candidates = [lines[end]!.trim()]
   for (let at = end; ; at--) {
     for (const raw of candidates) {
       const limit = parseBanner(agent, raw, now)
       if (!limit) continue
       const source = origin(agent, lines, at)
-      if (source === 'quote') return
+      if (source === 'quote') return 'quoted_banner'
       const fingerprint = createHash('sha256')
         .update(turn(agent, lines, at) + '\n' + raw)
         .digest('hex')
@@ -198,7 +209,7 @@ export function detect(agent: Provider, lines: string[], now: number): Limit | u
       return { ...limit, strong: false, fingerprint: 'ambiguous:' + fingerprint }
     }
     const part = at > 0 && end - at < 3 && agent !== 'antigravity' ? lines[at - 1]!.trim() : ''
-    if (!part || part.startsWith(layouts[agent].prompt)) return
+    if (!part || part.startsWith(layouts[agent].prompt)) return 'banner_unrecognized'
     candidates = candidates.flatMap((rest) => [part + ' ' + rest, part + rest])
   }
 }
