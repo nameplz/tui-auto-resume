@@ -39,7 +39,10 @@ type Run = {
   pending?: Job
 }
 
-const sameStop = (a: number, b: number) => Math.abs(a - b) <= 2000
+const drift = 2000
+const sameStop = (a: number, b: number) => Math.abs(a - b) <= drift
+// Orca's plugin API reports a failed turn as `done`; its sidebar calls the same stop `failed`.
+const idle = (state: string) => state === 'done' || state === 'failed'
 
 function refusal(error: unknown) {
   if (!record(error)) return
@@ -255,7 +258,7 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
       if (
         rows.length !== 1 ||
         !row ||
-        row.state !== 'done' ||
+        !idle(row.state) ||
         !timestamp(row.stateStartedAt) ||
         row.stateStartedAt > Date.now() ||
         row.agent !== agent ||
@@ -476,11 +479,13 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
         signal.aborted ||
         rows.length !== 1 ||
         !row ||
-        row.state !== 'done' ||
+        !idle(row.state) ||
         !timestamp(row.stateStartedAt) ||
         row.stateStartedAt > Date.now() ||
         (event.mainAgent
-          ? !sameStop(event.mainAgent.stateStartedAt, row.stateStartedAt)
+          ? // Subagents can keep the row working after the main agent stops.
+            row.stateStartedAt < event.mainAgent.stateStartedAt - drift ||
+            row.stateStartedAt > event.receivedAt + drift
           : row.stateStartedAt > event.receivedAt) ||
         !provider(row.agent) ||
         !id(row.sessionId) ||
@@ -506,7 +511,7 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
           same[0]?.sessionId !== sessionId ||
           same[0].agent !== agent ||
           !sameStop(same[0].stateStartedAt, row.stateStartedAt) ||
-          same[0].state !== 'done'
+          !idle(same[0].state)
         )
           return
         lines = await read(terminalId)
@@ -566,8 +571,8 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
     const { terminalId, mainAgent } = event
     const outcome = mainAgent?.outcome
     const stop =
-      event.state === 'done' &&
-      (!mainAgent || mainAgent.state === 'done') &&
+      idle(event.state) &&
+      (!mainAgent || idle(mainAgent.state)) &&
       (!outcome || outcome === 'failure' || outcome === 'unconfirmed')
     const at = mainAgent?.stateStartedAt ?? event.receivedAt
     const now = Date.now()

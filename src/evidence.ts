@@ -64,6 +64,9 @@ const banners = {
 const codexOffer =
   /^you['’]ve hit your usage limit(?: for [\w.-]+\. switch to another model now,|\. (?:upgrade to (?:plus|pro)(?: to continue using codex)? \(https:\/\/chatgpt\.com\/explore\/(?:plus|pro)\),(?: visit https:\/\/chatgpt\.com\/settings\/usage to purchase more credits)?|visit https:\/\/chatgpt\.com\/settings\/usage to purchase more credits|to get more access now, send a request to your admin)) or$/i
 const codexSubagentStatus = /^• (?:Started|Interacted with|Completed|Interrupted) `\/root(?:\/[\w-]+)+`$/
+const codexCollapsedTool = /^ {4}[▸⌕] \S/
+const codexUsageWarning =
+  /^⚠ Heads up, you have less than \d+% of your [\w-]+ limit left\. Run \/status for a breakdown\.$/
 const summary = /^[✻✽✶✳✢·] \p{L}+ for (?:\d+[hms] ){0,2}\d+[hms](?: · done [\p{L}\d\s,:.]+)?$/iu
 const unsafe =
   /^(?:➜|[$%#](?:\s|$))|allow command|approve|do you (?:want|trust)|proceed\?|esc to (?:cancel|interrupt)|\[y\/n\]/i
@@ -168,17 +171,36 @@ function lastIndex(rows: string[], pattern: RegExp) {
   return -1
 }
 
+// Codex prints usage warnings between a turn's rows and its limit banner.
+function rowsBefore(agent: Provider, lines: string[], at: number) {
+  const rows = lines.slice(0, at).map((line) => line.trimEnd())
+  if (agent !== 'codex' || !layouts.codex.error.test(lines[at]!)) return rows
+  for (;;) {
+    const head = lastIndex(rows, /^\S/)
+    const block = rows.slice(Math.max(0, head)).join('\n').trimEnd()
+    if (!codexUsageWarning.test(block.replace(/\n {2}(?=\S)/g, ' '))) return rows
+    rows.length = head
+  }
+}
+
 type Origin = 'turn' | 'ambiguous' | 'quote'
 function origin(agent: Provider, lines: string[], at: number): Origin {
   const { prompt, error, output, tool } = layouts[agent]
-  const rows = lines.slice(0, at).map((line) => line.trimEnd())
-  const gap = !rows.at(-1)
+  const rows = rowsBefore(agent, lines, at)
+  const gap = !rows.at(-1) || !lines[at - 1]!.trimEnd()
   while (rows.length && !rows.at(-1)) rows.pop()
   if (!rows.length) return 'turn'
   const marked = error.test(lines[at]!)
+  if (agent === 'codex' && marked && codexCollapsedTool.test(rows.at(-1)!)) return 'turn'
   if (agent === 'codex' && marked && !gap && codexSubagentStatus.test(rows.at(-1)!)) {
     const previous = rows.at(-2)
-    if (!previous || previous.startsWith('› ') || codexSubagentStatus.test(previous)) return 'turn'
+    if (
+      !previous ||
+      previous.startsWith('› ') ||
+      codexSubagentStatus.test(previous) ||
+      codexCollapsedTool.test(previous)
+    )
+      return 'turn'
     return 'quote'
   }
   const flush = /^\S/.test(lines[at]!)
@@ -201,7 +223,7 @@ function origin(agent: Provider, lines: string[], at: number): Origin {
 
 // Spaces and blank rows can change when a terminal resizes or a session reopens.
 function turn(agent: Provider, lines: string[], at: number) {
-  const rows = lines.slice(0, at)
+  const rows = rowsBefore(agent, lines, at)
   const asked = lastIndex(rows, new RegExp('^' + layouts[agent].prompt + '\\s+\\S'))
   const start = asked < 0 ? lastIndex(rows, /^[^\s└⎿]/) : asked
   if (start < 0) return ''
