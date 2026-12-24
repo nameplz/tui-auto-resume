@@ -1831,6 +1831,12 @@ const collapsedTools = [
   '    ▸ Ran 2 commands',
   "    ⌕ 3 tool calls · Searched for 'MIT' in https://github.com/colyseus/schema",
 ]
+const warning = '⚠ Heads up, you have less than 5% of your 5h limit left. Run /status for a breakdown.'
+const wrappedWarning = [
+  '⚠ Heads up, you have less than 5% of your',
+  '  5h limit left. Run /status for a',
+  '  breakdown.',
+]
 const incident = [
   '• Interacted with `/root/maid_window`',
   completed,
@@ -1933,7 +1939,38 @@ test('a failed stop resumes in a reopened terminal that reports failed', async (
   assert.deepEqual(f.sends(), [{ terminalId: 'new', text: 'Continue from where you left off.', enter: true }])
 })
 
+test('a warning does not hide which tool call came before the stop', () => {
+  const fingerprint = (tool: string) => {
+    const limit = detect('codex', ['• Ran ' + tool, '  └ ok', warning, codexStop, ...codexIdle], start)
+    assert.ok(typeof limit !== 'string', String(limit))
+    return limit.fingerprint
+  }
+  assert.equal(fingerprint('npm test'), fingerprint('npm test'))
+  assert.notEqual(fingerprint('npm test'), fingerprint('npm run build'))
+})
+
 const genuine: Screen[] = [
+  ...[
+    [warning],
+    wrappedWarning,
+    [warning.replace('5%', '25%'), warning],
+    [warning.replace('5h', 'weekly')],
+    ['', warning, ''],
+  ].flatMap((rows): Screen[] => [
+    ['Codex warning at the top ' + rows.join('|'), 'codex', [...rows, codexStop, ...codexIdle]],
+    ['Codex warning after a prompt ' + rows.join('|'), 'codex', ['› go', ...rows, codexStop, ...codexIdle]],
+    [
+      'Codex warning after an expanded tool ' + rows.join('|'),
+      'codex',
+      ['› go', '', '• Ran npm test', '  └ ok', ...rows, codexStop, ...codexIdle],
+    ],
+    ...collapsedTools.map((tool): Screen => [
+      'Codex warning after' + tool + rows.join('|'),
+      'codex',
+      ['• I will run the tests.', tool, ...rows, codexStop, ...codexIdle],
+    ]),
+  ]),
+  ['Codex warning after a subagent', 'codex', ['› go', completed, warning, codexStop, ...codexIdle]],
   ...collapsedTools.flatMap((tool): Screen[] => [
     ['Codex collapsed tool at the top' + tool, 'codex', [tool, codexStop, ...codexIdle]],
     ['Codex collapsed tool after a prompt' + tool, 'codex', ['› go', tool, codexStop, ...codexIdle]],
@@ -2085,7 +2122,52 @@ for (const [name, agent, lines] of genuine) {
 }
 
 const codexQuote = '  ' + banner + '. Try again at 4:00 PM.'
-const collapsedQuotes: Screen[] = [
+const codexQuotes: Screen[] = [
+  ...[[warning], wrappedWarning].flatMap((rows): Screen[] => [
+    [
+      'Codex prose above a warning ' + rows.length,
+      'codex',
+      ['• The exact message is:', ...rows, codexStop, ...codexIdle],
+    ],
+    [
+      'Codex indented warning and banner ' + rows.length,
+      'codex',
+      ['• Example:', ...rows.map((line) => '  ' + line), '  ' + codexStop, ...codexIdle],
+    ],
+    [
+      'Codex indented warning above a marked banner ' + rows.length,
+      'codex',
+      ['• Example:', ...rows.map((line) => '  ' + line), codexStop, ...codexIdle],
+    ],
+    [
+      'Codex tool output with a warning ' + rows.length,
+      'codex',
+      ['• Ran cat log', '  └ first', ...rows.map((line) => '    ' + line), '    ' + codexStop, ...codexIdle],
+    ],
+    ['Codex warning above an unmarked quote ' + rows.length, 'codex', [...rows, codexQuote, ...codexIdle]],
+    [
+      'Codex warning above a flush unmarked quote ' + rows.length,
+      'codex',
+      [...rows, codexQuote.trim(), ...codexIdle],
+    ],
+    [
+      'Codex prose between a warning and the banner ' + rows.length,
+      'codex',
+      [...rows, '• The exact message is:', codexStop, ...codexIdle],
+    ],
+    [
+      'Codex pasted warning ' + rows.length,
+      'codex',
+      ['› explain', ...rows.map((line) => '  ' + line), '  ' + codexStop, ...codexIdle],
+    ],
+  ]),
+  ...[
+    '• ' + warning,
+    '> ' + warning,
+    warning + ' This is an example:',
+    warning.replace(' Run /status for a breakdown.', ''),
+    '⚠ The exact message is:',
+  ].map((line): Screen => ['Codex near warning ' + line, 'codex', [line, codexStop, ...codexIdle]]),
   ...collapsedTools.flatMap((tool): Screen[] => [
     ['Codex unmarked quote below' + tool, 'codex', [tool, codexQuote, ...codexIdle]],
     ['Codex flush unmarked quote below' + tool, 'codex', [tool, '', codexQuote.trim(), ...codexIdle]],
@@ -2100,13 +2182,13 @@ const collapsedQuotes: Screen[] = [
   ]),
   ['Codex flush text with a tool glyph', 'codex', ['▸ Ran 2 commands', codexStop, ...codexIdle]],
 ]
-for (const [name, , lines] of collapsedQuotes) {
+for (const [name, , lines] of codexQuotes) {
   test('classifies as quoted: ' + name, () => {
     assert.equal(detect('codex', [...lines], start), 'quoted_banner')
   })
 }
 const quoted: Screen[] = [
-  ...collapsedQuotes,
+  ...codexQuotes,
   [
     'Codex quoted block with status',
     'codex',
