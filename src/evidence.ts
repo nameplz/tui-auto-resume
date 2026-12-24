@@ -67,6 +67,8 @@ const codexSubagentStatus = /^• (?:Started|Interacted with|Completed|Interrupt
 const codexCollapsedTool = /^ {4}[▸⌕] \S/
 const codexUsageWarning =
   /^⚠ Heads up, you have less than \d+% of your [\w-]+ limit left\. Run \/status for a breakdown\.$/
+const codexUsageStatus =
+  /(?:^\s*|(?<=[^\s›└])\s+)⚠ (?:\d+[hm]|daily|weekly|monthly|annual|(?:secondary )?usage) limit: \d{1,3}% left · resets at (?:[A-Z][a-z]{2} \d{1,2}(?:(?:st|nd|rd|th)?, \d{4})? (?:at )?)?\d{1,2}:[0-5]\d [AP]M · \/status\s*$/
 const summary = /^[✻✽✶✳✢·] \p{L}+ for (?:\d+[hms] ){0,2}\d+[hms](?: · done [\p{L}\d\s,:.]+)?$/iu
 const unsafe =
   /^(?:➜|[$%#](?:\s|$))|allow command|approve|do you (?:want|trust)|proceed\?|esc to (?:cancel|interrupt)|\[y\/n\]/i
@@ -166,6 +168,14 @@ function transcriptEnd(agent: Provider, lines: string[]): number | LayoutSkip {
   return tail.length ? offset + tail.length - 1 : 'banner_unrecognized'
 }
 
+function withoutUsageStatus(lines: string[]) {
+  const composer = lastIndex(lines, /^›/)
+  return lines.flatMap((line, at) => {
+    if (at >= composer || !codexUsageStatus.test(line)) return [line]
+    return line.replace(codexUsageStatus, '') || []
+  })
+}
+
 function lastIndex(rows: string[], pattern: RegExp) {
   for (let i = rows.length - 1; i >= 0; i--) if (pattern.test(rows[i]!)) return i
   return -1
@@ -232,7 +242,8 @@ function turn(agent: Provider, lines: string[], at: number) {
   return [rows[start], ...(end < 0 ? rest : rest.slice(0, end))].join('').replace(/\s/g, '')
 }
 
-export function detect(agent: Provider, lines: string[], now: number): Limit | DetectionSkip {
+export function detect(agent: Provider, screen: string[], now: number): Limit | DetectionSkip {
+  const lines = agent === 'codex' ? withoutUsageStatus(screen) : screen
   const end = transcriptEnd(agent, lines)
   if (typeof end === 'string') return end
   let candidates = [lines[end]!.trim()]
