@@ -1739,7 +1739,7 @@ test('a due resume activates its workspace once and then sends', async () => {
   await f.emit()
   await tick(minute - 1)
   assert.deepEqual(f.host.callsOf('workspace.open'), [])
-  await tick(1)
+  await tick(501)
   assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: 'listed' }])
   assert.equal(f.sends().length, 1)
   assert.equal(activationLogs(f).length, 1)
@@ -1766,6 +1766,19 @@ test('the prompt waits until the activated workspace is in view', async () => {
   f.host.respond('workspace.readContext', focused)
   await tick(500)
   assert.equal(f.sends().length, 1)
+})
+
+test('a restart during activation keeps the job', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  await f.emit()
+  await tick(minute)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  await f.worker.deactivate()
+  const next = await setup({ storage: JSON.parse(JSON.stringify(f.host.data().storage)) })
+  await tick(0)
+  assert.equal(next.sends().length, 1)
+  assert.deepEqual(f.sends(), [])
 })
 
 for (const reason of ['refused', 'ignored'] as const) {
@@ -1844,8 +1857,10 @@ test('resumes due together in two workspaces take turns', async () => {
     if (method === 'workspace.open') {
       const call = f.host.callsOf('workspace.open').at(-1)
       assert.ok(record(call))
-      view = String(call.workspaceId)
-      f.host.respond('workspace.readContext', { ...focused, workspaceId: view })
+      setTimeout(() => {
+        view = String(call.workspaceId)
+        f.host.respond('workspace.readContext', { ...focused, workspaceId: view })
+      }, 700)
     }
     if (method === 'terminal.sendText') {
       const call = f.sends().at(-1)
@@ -1859,6 +1874,151 @@ test('resumes due together in two workspaces take turns', async () => {
   assert.deepEqual(sent, ['a in a', 'b in b'])
   assert.equal(f.host.callsOf('workspace.open').length, 2)
   assert.deepEqual(waitingLogs(f), [])
+})
+
+test('a terminal reissued during activation receives the prompt', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  f.after(async (method) => {
+    if (method !== 'workspace.open') return
+    f.agents({ ...row, terminalId: 'reissued' })
+    f.host.respond('workspace.readContext', focused)
+  })
+  await f.emit()
+  await tick(2 * minute)
+  assert.deepEqual(
+    f.sends().map((s) => record(s) && s.terminalId),
+    ['reissued'],
+  )
+})
+
+test('the idle event of a reopened session does not cancel its activation', async () => {
+  const f = await setup()
+  await f.emit()
+  f.agents()
+  f.host.respond('workspace.readContext', away)
+  f.after(async (method) => {
+    if (method === 'agent.resume') f.agents({ ...row, terminalId: 'new', stateStartedAt: now })
+  })
+  await tick(minute)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  await f.emit({ terminalId: 'new', paneKey: 'new', receivedAt: now })
+  f.host.respond('workspace.readContext', focused)
+  await tick(500)
+  assert.equal(f.launches().length, 1)
+  assert.deepEqual(
+    f.sends().map((s) => record(s) && s.terminalId),
+    ['new'],
+  )
+})
+
+test('a failed focus reading during activation does not drop the job', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  let opened = false
+  f.after(async (method) => {
+    if (method === 'workspace.open') opened = true
+    if (method === 'workspace.readContext' && opened) throw Error('unavailable')
+  })
+  await f.emit()
+  await tick(minute + 1000)
+  assert.equal(f.sends().length, 0)
+  f.after(async () => {})
+  f.host.respond('workspace.readContext', focused)
+  await tick(500)
+  assert.equal(f.sends().length, 1)
+})
+
+test('leaving the activated workspace parks the job without activating it again', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  f.after(async (method) => {
+    if (method === 'workspace.open') f.host.respond('workspace.readContext', focused)
+    if (method !== 'terminal.sendText') return
+    f.host.respond('workspace.readContext', away)
+    throw Object.assign(Error('terminal is outside the active worktree'), { code: 'action_failed' })
+  })
+  await f.emit()
+  await tick(2 * minute)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  assert.equal(f.sends().length, 1)
+  assert.equal(waitingLogs(f).length, 1)
+})
+
+test('turning requireFocus off during a focus check still delivers', async () => {
+  const f = await setup({ settings: { requireFocus: true } })
+  f.host.respond('workspace.readContext', away)
+  const lock = gate()
+  f.after(async (method) => {
+    if (method === 'workspace.readContext') await lock.wait
+  })
+  await f.emit()
+  await tick(minute)
+  await f.api.settings.set('requireFocus', false)
+  await tick(0)
+  switchOnOpen(f)
+  lock.release()
+  await tick(500)
+  assert.equal(f.sends().length, 1)
+})
+
+test('repeated idle events do not activate or announce a parked job again', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  await f.emit()
+  await tick(2 * minute)
+  for (let n = 0; n < 3; n++) {
+    await f.emit({ receivedAt: now })
+    await tick(minute)
+  }
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  assert.equal(waitingLogs(f).length, 1)
+  assert.equal(f.host.callsOf('notifications.show').length, 1)
+  f.host.respond('workspace.readContext', focused)
+  await f.worker.emit('workspace.changed', { context: focused })
+  await tick(0)
+  assert.equal(f.sends().length, 1)
+})
+
+test('a setting changed during activation does not drop the job', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  await f.emit()
+  await tick(minute)
+  await f.api.settings.set('bufferSeconds', 1)
+  await tick(0)
+  f.host.respond('workspace.readContext', focused)
+  await tick(500)
+  assert.equal(f.sends().length, 1)
+})
+
+test('turning requireFocus on stops an activation that is still queued', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  f.agents(row, { ...row, terminalId: 't2', sessionId: 's2' })
+  await f.emit()
+  await f.emit({ terminalId: 't2', sessionId: 's2', paneKey: 'p2' })
+  await tick(minute)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  await f.api.settings.set('requireFocus', true)
+  await tick(minute)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  assert.equal(waitingLogs(f).length, 2)
+})
+
+test('a stuck activation does not delay a resume that is already in view', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', byTerminal)
+  f.agents({ ...row, terminalId: 't2', sessionId: 's2' }, row)
+  f.after((method) => (method === 'workspace.open' ? new Promise(() => {}) : Promise.resolve()))
+  await f.emit({ terminalId: 't2', sessionId: 's2', paneKey: 'p2' })
+  await f.emit()
+  await tick(minute)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  assert.deepEqual(
+    f.sends().map((s) => record(s) && s.terminalId),
+    ['t1'],
+  )
 })
 
 test('requireFocus announces a parked job once and delivers on focus', async () => {
@@ -1891,7 +2051,7 @@ test('turning requireFocus off delivers a parked job', async () => {
   await tick(minute)
   assert.equal(f.sends().length, 0)
   await f.api.settings.set('requireFocus', false)
-  await tick(0)
+  await tick(500)
   assert.equal(f.sends().length, 1)
 })
 
@@ -1914,7 +2074,7 @@ for (const requireFocus of [false, true]) {
     assert.equal(next.host.callsOf('notifications.show').length, requireFocus ? 1 : 0)
     next.host.respond('workspace.readContext', focused)
     await next.worker.emit('workspace.changed', { context: focused })
-    await tick(0)
+    await tick(500)
     assert.equal(next.sends().length, 1)
     assert.deepEqual(f.sends(), [])
   })

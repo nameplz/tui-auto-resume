@@ -9,6 +9,7 @@
   "main": "src/worker.ts",
   "capabilities": [
     { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
     { "kind": "agent:read" },
     { "kind": "terminal:read" },
     { "kind": "agent:launch" },

@@ -1,6 +1,6 @@
 # TUI Auto Resume
 
-Orca 1.4.259 or later can run this trusted worker. It can read terminal output, open agent sessions and submit a continuation prompt with Enter. The default prompt is “Continue from where you left off.”
+Orca 1.4.259 or later can run this trusted worker. It can read terminal output, switch the workspace that Orca shows, open agent sessions and submit a continuation prompt with Enter. The default prompt is “Continue from where you left off.”
 
 Click **Auto Resume** to see scheduled sessions. **Cancel Pending Resumes** clears the queue. **Toggle TUI Auto Resume** turns the worker's scheduling on or off. Turning it off cancels pending work.
 
@@ -14,9 +14,9 @@ The worker uses the time zone in the banner or the local clock when the banner o
 
 The worker checks for a unique idle agent with the expected session and provider before and after reading the screen. It recognizes an empty input prompt and a matching footer. Codex can have one blank row between them. Claude Code can have one status line between the input frame and the footer. A status line that looks like a shell prompt or an approval question prevents delivery. Other custom layouts can cause skipped resumes. The agent's idle timestamp can shift by up to two seconds without dropping the job. Subagents can keep a session working after its main agent stops, so the first check also accepts a session that became idle between that stop and the status event. If Orca changes a terminal ID, the worker follows a single matching provider and session in the same workspace. It skips ambiguous matches. A missing terminal can reopen only if both agent and terminal lists confirm its absence. A newly started session has up to 12 readiness checks, 500 milliseconds apart.
 
-By default, the worker tries to send a due resume without checking which workspace has focus. To make it wait until you focus the session's workspace, turn on **Wait for workspace focus before resuming** (`requireFocus`). Turning it off again releases the waiting sessions.
+Orca 1.4.320 accepts plugin input only for terminals in the active workspace. When a resume is due in another workspace, the worker first checks the session and screen. It then writes a log line, switches Orca to that workspace and waits up to ten seconds for the switch. Before sending, it checks the session and screen again. Resumes that are due together take turns. Orca stays on the last workspace that the worker activated. If Orca does not switch or refuses the input, the resume waits for focus.
 
-Orca can still refuse the input. Orca 1.4.320 accepts plugin input only for terminals in the active workspace, so a resume that is due in another workspace waits for focus with either setting.
+To keep the worker from switching workspaces, turn on **Wait for workspace focus before resuming** (`requireFocus`). Each resume then waits until you focus its workspace. Turning the setting off again releases the waiting sessions.
 
 When a resume starts to wait, the worker writes one log line and shows one notification. The status bar shows how many sessions are waiting. After you focus the workspace, the worker checks the session and screen again. Waiting costs no retries and counts toward the original deadline. Resuming manually or cancelling the job stops the wait.
 
