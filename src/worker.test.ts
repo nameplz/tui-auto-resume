@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import type { OrcaWorkerApi, PluginEvents, JsonValue } from 'orca/worker'
 import activate, { deactivate } from './worker'
+import { detect } from './evidence'
 import { lookup, parseQuota, record, resolveCli, unavailable, type Quota } from './quota'
 
 const minute = 60000,
@@ -118,6 +119,8 @@ async function setup(
     },
   })
   let api!: OrcaWorkerApi
+  let handler!: (event: Event) => unknown
+  let failedRow = false
   let afterRead = async () => {}
   let beforeWrite = async (_value: JsonValue) => {}
   let afterCall = async (_method: string) => {}
@@ -132,8 +135,10 @@ async function setup(
               if (property !== 'call') return Reflect.get(target, property)
               return async (...args: Parameters<typeof target.call>) => {
                 const response = await target.call(...args)
+                const failed = failedRow && args[0] === 'agents.list' && response && 'agents' in response
+                const rows = failed && response.agents.map((agent) => ({ ...agent, state: 'failed' }))
                 await afterCall(args[0])
-                return response
+                return rows ? { agents: rows } : response
               }
             },
           },
@@ -142,6 +147,13 @@ async function setup(
           {
             ...orca,
             host: bridge,
+            events: {
+              ...orca.events,
+              on(name, listener) {
+                if (name === 'agent.status.changed') handler = listener as typeof handler
+                return orca.events.on(name, listener)
+              },
+            },
             storage: options.shared ?? {
               ...orca.storage,
               get: async (k) => {
@@ -177,8 +189,19 @@ async function setup(
       beforeWrite = fn
     },
     emit: (patch: Partial<Event> = {}) => worker.emit('agent.status.changed', { ...event, ...patch }),
+    // Orca's schemas have no `failed` state, so these two inject it past the mock host's checks.
+    failRow(patch: Partial<typeof row> = {}) {
+      host.respond('agents.list', { agents: [{ ...row, ...patch }] })
+      failedRow = true
+    },
+    async emitFailed(patch: Partial<Event> = {}) {
+      await handler({ ...event, ...patch, state: 'failed' as Event['state'] })
+    },
     lines: (...lines: string[]) => host.respond('terminal.read', { lines, truncated: false }),
-    agents: (...agents: unknown[]) => host.respond('agents.list', { agents }),
+    agents(...agents: unknown[]) {
+      host.respond('agents.list', { agents })
+      failedRow = false
+    },
     sends: () => host.callsOf('terminal.sendText'),
     launches: () => host.callsOf('agent.resume'),
   }
@@ -780,7 +803,8 @@ test('a replay cannot submit twice even across restart and budget reset', async 
 })
 test('stale, future and mismatched stops cannot schedule', async () => {
   const f = await setup()
-  await f.emit({ mainAgent: { ...failure, stateStartedAt: start - 2001 } })
+  await tick(3000)
+  await f.emit({ receivedAt: now, mainAgent: { ...failure, stateStartedAt: start + 2001 } })
   await tick(minute)
   await f.emit({ receivedAt: now + 1 })
   await tick(minute)
@@ -1476,7 +1500,20 @@ for (const delta of [-2001, -2000, -1500, -1, 1, 1500, 2000, 2001]) {
     await tick(3000)
     await f.emit({ receivedAt: now, mainAgent: { ...failure, stateStartedAt: start + delta } })
     await tick(minute)
-    assert.equal(f.sends().length, Math.abs(delta) <= 2000 ? 1 : 0)
+    assert.equal(f.sends().length, delta <= 2000 ? 1 : 0)
+  })
+}
+for (const [late, sent] of [
+  [2000, 1],
+  [2001, 0],
+] as const) {
+  test('a row that went idle ' + late + 'ms after the event receipt', async () => {
+    const f = await setup()
+    await tick(50_000)
+    f.agents({ ...row, stateStartedAt: start + 40_000 + late })
+    await f.emit({ receivedAt: start + 40_000, mainAgent: failure })
+    await tick(hour)
+    assert.equal(f.sends().length, sent)
   })
 }
 
@@ -1785,7 +1822,134 @@ for (const [reason, lines] of [
   })
 }
 
+const completed = '• Completed `/root/maid_art`'
+const collapsedRan =
+  "    ▸ Ran p=~/.codex/plugins/cache/pstack-claude/pstack/1.0.2/skills; v=.claude/skills/verify; d=/tmp/maid.3QnGpD; python3 - <<'PY' …"
+const collapsedTools = [
+  collapsedRan,
+  '    ▸ 5 tool calls · Viewed image /tmp/christmas.png',
+  '    ▸ Ran 2 commands',
+  "    ⌕ 3 tool calls · Searched for 'MIT' in https://github.com/colyseus/schema",
+]
+const incident = [
+  '• Interacted with `/root/maid_window`',
+  completed,
+  collapsedRan,
+  '■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 25th, 2026 2:14 AM.',
+  '› Ask Codex to do anything',
+  '  GPT-6.3 Astra medium · arcade-new-games · feat/arcade-new-games · Context 70% used · 5h 0% left · weekly 57% left · Main [default]',
+  '  ← for agents · ? for shortcuts' + ' '.repeat(213) + '⚠ 5 warnings · f2 to view',
+]
+const incidentReset = new Date(2026, 11, 25, 2, 14).getTime()
+
+test('detects the Codex limit below a collapsed tool call on 2026-12-24', () => {
+  const limit = detect('codex', incident, new Date(2026, 11, 24, 22, 7).getTime())
+  assert.ok(typeof limit !== 'string', String(limit))
+  assert.equal(limit.strong, true)
+  assert.equal(limit.reset, incidentReset)
+})
+test('resumes the 2026-12-24 stop whose subagents finished 43 seconds after the main agent', async () => {
+  const stoppedAt = new Date(2026, 11, 24, 22, 6, 7, 100).getTime()
+  now = stoppedAt + 43_072
+  const f = await setup()
+  f.agents({ ...row, stateStartedAt: now })
+  f.lines(...incident)
+  await f.emit({ receivedAt: now, mainAgent: { ...failure, stateStartedAt: stoppedAt } })
+  await tick(incidentReset - now - 1)
+  assert.deepEqual(f.sends(), [])
+  await tick(1)
+  assert.equal(f.sends().length, 1)
+  await f.emit({ receivedAt: now, mainAgent: { ...failure, stateStartedAt: stoppedAt } })
+  await tick(hour)
+  assert.equal(f.sends().length, 1)
+})
+
+for (const [name, emit, mainAgent] of [
+  ['without a main agent', 'emitFailed', undefined],
+  ['with a done main agent', 'emitFailed', failure],
+  ['with a failed main agent', 'emitFailed', { ...failure, state: 'failed' as Event['state'] }],
+  ['from a done event', 'emit', failure],
+] as const) {
+  test('a failed row resumes once ' + name, async () => {
+    const f = await setup()
+    f.failRow()
+    await f[emit]({ mainAgent })
+    await tick(minute)
+    assert.equal(f.sends().length, 1)
+    await f[emit]({ mainAgent, receivedAt: now })
+    await tick(minute)
+    assert.equal(f.sends().length, 1)
+  })
+}
+for (const outcome of ['success', 'cancellation', 'superseded', 'interruption'] as const) {
+  test('a failed state with outcome ' + outcome + ' never schedules', async () => {
+    const f = await setup()
+    f.failRow()
+    await f.emitFailed({ mainAgent: { ...failure, outcome } })
+    await tick(hour)
+    assert.deepEqual(f.sends(), [])
+  })
+}
+for (const [state, sent] of [
+  ['failed', 1],
+  ['done', 1],
+  ['working', 0],
+] as const) {
+  test('a failed stop with a blank first screen rereads a ' + state + ' row', async () => {
+    const f = await setup()
+    f.failRow()
+    f.lines(' ')
+    const stop = f.emitFailed()
+    await tick(100)
+    if (state !== 'failed') f.agents({ ...row, state })
+    f.lines(...screen)
+    await tick(200)
+    await stop
+    f.failRow()
+    await tick(minute)
+    assert.equal(f.sends().length, sent)
+  })
+  test('a failed stop that is ' + state + ' at the final check', async () => {
+    const f = await setup()
+    f.failRow()
+    await f.emitFailed()
+    let reads = 0
+    f.after(async (method) => {
+      if (method === 'terminal.read' && ++reads === 2 && state !== 'failed') f.agents({ ...row, state })
+    })
+    await tick(minute)
+    assert.equal(f.sends().length, sent)
+  })
+}
+test('a failed stop resumes in a reopened terminal that reports failed', async () => {
+  const f = await setup()
+  f.failRow()
+  await f.emitFailed()
+  f.agents()
+  await tick(minute)
+  assert.equal(f.launches().length, 1)
+  f.failRow({ terminalId: 'new', stateStartedAt: now })
+  await tick(1000)
+  assert.deepEqual(f.sends(), [{ terminalId: 'new', text: 'Continue from where you left off.', enter: true }])
+})
+
 const genuine: Screen[] = [
+  ...collapsedTools.flatMap((tool): Screen[] => [
+    ['Codex collapsed tool at the top' + tool, 'codex', [tool, codexStop, ...codexIdle]],
+    ['Codex collapsed tool after a prompt' + tool, 'codex', ['› go', tool, codexStop, ...codexIdle]],
+    ['Codex collapsed tool after a subagent' + tool, 'codex', [completed, tool, codexStop, ...codexIdle]],
+    ['Codex subagent after a collapsed tool' + tool, 'codex', [tool, completed, codexStop, ...codexIdle]],
+    [
+      'Codex collapsed tool after assistant text' + tool,
+      'codex',
+      ['› go', '• I will run the tests.', tool, codexStop, ...codexIdle],
+    ],
+    [
+      'Codex collapsed tool and a blank row' + tool,
+      'codex',
+      ['› go', '', '• I will run the tests.', '', tool, '', codexStop, ...codexIdle],
+    ],
+  ]),
   ['Codex bare prompt and status', 'codex', [codexStop, '›', modelStatus, agentsFooter]],
   ['Codex status and agents', 'codex', [codexStop, ...configuredIdle, agentsFooter]],
   ['Codex padded status and agents', 'codex', [codexStop, ...codexIdle, agentsFooter]],
@@ -1921,7 +2085,28 @@ for (const [name, agent, lines] of genuine) {
 }
 
 const codexQuote = '  ' + banner + '. Try again at 4:00 PM.'
+const collapsedQuotes: Screen[] = [
+  ...collapsedTools.flatMap((tool): Screen[] => [
+    ['Codex unmarked quote below' + tool, 'codex', [tool, codexQuote, ...codexIdle]],
+    ['Codex flush unmarked quote below' + tool, 'codex', [tool, '', codexQuote.trim(), ...codexIdle]],
+    ['Codex tool output below' + tool, 'codex', [tool, '    ' + codexStop, ...codexIdle]],
+    ['Codex prose after' + tool, 'codex', [tool, '• The exact message is:', codexStop, ...codexIdle]],
+    [
+      'Codex prose that quotes the marker after' + tool,
+      'codex',
+      [tool, '• The exact message is:', '', '  ' + codexStop, ...codexIdle],
+    ],
+    ['Codex prompt that pastes' + tool, 'codex', ['› explain', tool, '  ' + codexStop, ...codexIdle]],
+  ]),
+  ['Codex flush text with a tool glyph', 'codex', ['▸ Ran 2 commands', codexStop, ...codexIdle]],
+]
+for (const [name, , lines] of collapsedQuotes) {
+  test('classifies as quoted: ' + name, () => {
+    assert.equal(detect('codex', [...lines], start), 'quoted_banner')
+  })
+}
 const quoted: Screen[] = [
+  ...collapsedQuotes,
   [
     'Codex quoted block with status',
     'codex',
