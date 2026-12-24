@@ -43,6 +43,19 @@ async function tick(ms: number) {
   now = end
   await flush()
 }
+async function passRereads(handled: Promise<unknown>) {
+  let done = false
+  const result = handled.finally(() => {
+    done = true
+  })
+  while (!done) {
+    for (let n = 0; n < 5 && !done; n++) await flush()
+    const next = Math.min(...[...timers.values()].map((timer) => timer.at)) - now
+    if (done || next > 1500) break
+    await tick(next)
+  }
+  await result
+}
 function gate() {
   let release!: () => void
   const wait = new Promise<void>((resolve) => {
@@ -190,14 +203,16 @@ async function setup(
     write(fn: (value: JsonValue) => Promise<void>) {
       beforeWrite = fn
     },
-    emit: (patch: Partial<Event> = {}) => worker.emit('agent.status.changed', { ...event, ...patch }),
+    begin: (patch: Partial<Event> = {}) => worker.emit('agent.status.changed', { ...event, ...patch }),
+    emit: (patch: Partial<Event> = {}) =>
+      passRereads(worker.emit('agent.status.changed', { ...event, ...patch })),
     // Orca's schemas have no `failed` state, so these two inject it past the mock host's checks.
     failRow(patch: Partial<typeof row> = {}) {
       host.respond('agents.list', { agents: [{ ...row, ...patch }] })
       failedRow = true
     },
     async emitFailed(patch: Partial<Event> = {}) {
-      await handler({ ...event, ...patch, state: 'failed' as Event['state'] })
+      await passRereads(Promise.resolve(handler({ ...event, ...patch, state: 'failed' as Event['state'] })))
     },
     lines: (...lines: string[]) => host.respond('terminal.read', { lines, truncated: false }),
     agents(...agents: unknown[]) {
@@ -286,7 +301,7 @@ test('no offline schedule for incidental text or unverified generic errors', asy
 test('session reset clock from a delayed snapshot', async () => {
   const f = await setup()
   f.lines(' ')
-  const stop = f.emit()
+  const stop = f.begin()
   await tick(100)
   f.lines("You've hit your session limit · resets 4pm", '›', '? for shortcuts')
   await tick(200)
@@ -396,7 +411,7 @@ test('settings apply to lookup, preserve scheduled due time, disable clears', as
       return unavailable
     },
   })
-  const stop = f.emit()
+  const stop = f.begin()
   await flush()
   await f.api.settings.set('fallbackRetryMinutes', 2)
   await flush()
@@ -825,7 +840,7 @@ test('delayed events retain their original deadline', async () => {
   f.after(async (method) => {
     if (method === 'terminal.read') await lock.wait
   })
-  const stop = f.emit({ mainAgent: failure })
+  const stop = f.begin({ mainAgent: failure })
   await tick(31_000)
   lock.release()
   await stop
@@ -2892,3 +2907,270 @@ for (const drift of [-2001, -2000, -1, 1, 2000, 2001]) {
     })
   }
 }
+
+const astraTail = [
+  '› Xxxxx 0: Xxxxxxxxx 가가가 (Xxx Xxxx) xxx-xx-xxx xx xxxx/xxxxxx-xxx-xxxxx (XXXX 0xxx0xx, Xxxxx 0 가가가 가가가가 가가가 xxxxxxxx). Xxxxxx xxxxx xxxxxxxxxxxx xxxxxxxx: 0. Xxxx xxx xxxxxx ~/.xxxxx/xxxxxxx/xxxxx/xxxxxx-xxxxxx/xxxxxx/0.0.0/xxxxxx/xxxxxx-xxxx/XX…',
+  '  ──────────────────  ───────────────────────────────────────────────────────────────────────────────────────────────────────────',
+  '   Xxxxxxxxx 가가가    Xxxxxxxxx xxxxxxxxxxxxx xxxx xxx xxxx xxxxxxxxx. Xx xxxxxx xxxxxxxxxxx xxxxxxxx.',
+  '  ### Xxxxxxxxxxxx',
+  '   Xxxxx                      Xxxxxx',
+  '  ━━━━━━━━━━━━━━━━━━━━━━━━━  ━━━━━━━━━━━━━━━━━━━━',
+  '   xxx xxx xxxxxx             ✅ Xxxxxx',
+  '  ─────────────────────────  ────────────────────',
+  '   Xxxxxx xxxx xxxxx          ✅ 000',
+  '  ─────────────────────────  ────────────────────',
+  '   Xxxxxxx xxxxxx             ✅ 00',
+  '  ─────────────────────────  ────────────────────',
+  '   XxxXxxxxx xxxxxxxxx        ✅ 0/0',
+  '  ─────────────────────────  ────────────────────',
+  '   Xxxxx xxxxxxxxx            ✅ 0/0',
+  '  ─────────────────────────  ────────────────────',
+  '   Xxxxxxx xxxxxxxx           ✅ 0/0',
+  '  ─────────────────────────  ────────────────────',
+  '   Xxxxxx xxxx xxxxxxxxxxx    ✅ 0,000 xxxxxxxxx',
+  '  ─────────────────────────  ────────────────────',
+  '   XxxXxx Xxxxxxx             ✅ Xxxxxx',
+  '  ─────────────────────────  ────────────────────',
+  '   Xxxxxxxxxx Xxxxx           ✅ Xxxxxx',
+  '  Xxx xxx-xxxxxx xxxxxxx xxxxx xxxxxxx xxxxxxx xxxxxx xxxxxxxx. Xxxx xxxxxx xxx xxxxxx xxxxxxx xxxx xxxxxxxxx.',
+  '  Xxx Xxxxxx xxxxxxx xxxx xxxxxxxxx xxx xxxx xxxxx xxx xxxxxxxx xxxx xxx xx xxxxxxxxx xxxxx xx xxxxx. Xxxxxx Xxxxxxxxxx xxxxxxx xxxxxxx xxxxxxxxxx.',
+  '  ### Xxxxxxxx',
+  '  Xxxxx XX #00 xxxxxxx Xxxxx xxxx xxxx-xxxxx xxxxxxxx. Xxx xxxxxxx xxxx xx xxxxx. Xxxx xx xxxxxxxxx.',
+  '  Xxx xxxxxxxxxxx xxxxx xxxxxxx xxxxx xxxxxxxx-xxx xxxxxxxxx, xxx xxxxxxxxx. XX xxxxxx xx xxxxx xxxxx xx xxxxxxxxx Xxxxxxxxx xxxx-xxxxxx xxxxxx xxxxxxx.',
+  '  Xxxxxxxx xxxxxxx xxxx xxx xxxx xxx Xxxxx 0 — 가가가.',
+  '• Context compacted · 59s',
+  '› Xxxxx 0: Xxxxxxxxx 가가가 (Xxxxxxxxx) xxx-xx-xxx xx xxxx/xxxxxx-xxx-xxxxx (XXXX xx00x0x, Xxxxx 0 가가가 xxxxxxxx).',
+  '  Xxxxxx xxxxx xxxxxxxxxxxx xxxxxxxx:',
+  '  0. Xxxx xxx xxxxxx ~/.xxxxx/xxxxxxx/xxxxx/xxxxxx-xxxxxx/xxxxxx/0.0.0/xxxxxx/xxxxxx-xxxx/XXXXX.xx xxx xxxxxxxxxx/xxxxx-xxxxx.xx.',
+  '  0. Xxxx /xxx/xxxxx-xxxxxx-xxxx/xxxx.xx (xxxxxxxxxx xxxxxxx 0.0 가가가: xxxxxxxx xxxxxx, xxxxxxxxxxxx xxxxx, xxxxx xxxxxxx, xxxxxx xxxxxx xxxx xxxx xxx xxxx, xxxxxxx xxxxx, xxxxxxxx xxxxxxxx; xxxx xxxxxx xxxxx, xxxxx xxxxx, xxxxxxx 0 xxxx xxxxxxxxx, xxx',
+  '     Xxxxxxxxxx Xxxx Xxxx XX xxxxx xxxxxx) xxx xxxxxxx xxxx xxxxxx xxxxxxx (/xxx/xxxxx-xxxxxx-xxxx/xxxxx-xxxxxx-xxxxxxx-xxxxx.xxx xxx /xxx/xxxxx-xxxxxx-xxxx/xxxxx-xxxxxx-xxxxxxxxx-xxxxx.xxx, xxxxxx-xxxx xxxxx 가가가). Xxxxxxxxxx xxxxx xxx xxxxxxx xx xxxx',
+  "     xxxxxx: xxx xxxxxx xxxx (가가 · 가가가, xxxxxx xxxxx xxxx xxx xxxx xxxx, 가가가 00 가가가 가가 00 가가가가 가가가가), xxx xxxxx xxxxxxxxxxxx' xxxxx xxx xxxxxxxx xx xxx xxxxxx (가가, 가가 / 가가가 / 가가 가), xxxx xxxx xxx 가 가가 xx xxx xxxxxx xxxx xxx",
+  '     가 가 가 xxx 가가가 xxxxxxx, xxx xxxxx xxxxx (0가가가 / 0 xxxxx, 가가 가가, 가가 가가), xxxx xxxxx xxx xxxxxx, xxx xxxxxx. Xxxxx xxxxxx xxxxxxxx xxxx /xxx/xxxxx-xxxxxx-xxxx/.',
+  '  0. Xxxxxxxxx 가가가 xxxxxxxxxx xxxxxx xxxxx, xxxxxxxxxxx Xxxxxx/XX, xxx xxxx XX:',
+  '      • Xxxx xxxxx xxxxxx xxxxxxxxxx xxxxx/xxxxx-xxxx.xxx xxxxxx xxxxxxxxxx xxxxxxx xxxxxxxxxxx/, xxxx/, xxx xxxx/xxxxx/.',
+  '      • Xxxxxxxx xx xxxxxxxxxxx/xxx/xxxxx.xx xxxxx Xxxxx 0 xxxxx: 0-0 xxxxxxx, xxx xxxxxx xx xxx xxxxxxxx xxx xxxxx xxxxx xxx xxxxx xx 00 xx xxxxx xxx xxxxxx xx 00 xx xxxxxx (xx XX xxxxx), xxxxxx xxxxxxxx xxx xxxxx.',
+  '      • 0 xxxxxx; xx xxxx xxxxx xxxxxxxxxxxx xxxxxx 가 가 가 xx 가가가 xxxxxxxxxxxxxx. Xxxxxxx xxxxx xx xxxxxxxxxxxx, xxxxxxxx xxxxx xxxxxxxx xxx xxxxxxxxxxx xxxxxx xxxx xxx xxxxx. Xxxxx 00 xxxxxxx xx x xxxxx, xxxxxxxxxxxx xxx xxxx xxx xxxxx xxx xxxxxxxxxxxxx',
+  '        xxxxx.',
+  '      • Xxxxxxx xxx xxxxx: xxx xxxx 00 = 0 xxxxxx, xxx = 0 xxxxxx, xxxx = 0 xxxxx, xxxx = 0 xxxxxx; xxx xxx 0 xxxxxx xxx xxxxxx xxxxxxx (xxxx xxxxxxx xxxxxxxxxxxxxxxxx).',
+  '      • Xx xxxxx xx xxxxxxx, xxx xx xxxxx, xxxxxx xxxx, xx xxxxxxxxx. Xxxxxx xxx xxxxx xxxx xx xxxxxxxx xx xxxxxx.',
+  "      • Xxx xxxxxx'x xxxx-xxxx xxxx xxx xxx xxxxxxxxx xxxx xxx xxxxxx; xxxxxxxxxxxx' xxxxx xxx xxxxxx. Xxx-xxxxxx xxxxxxxxxx xxxx xxxxx xxxx xxx xxxx xxxx xx xxxx xxxxx xxxxxx xxxxxx, xxxxxxxxx xx xxxxxxxxxx.",
+  '      • Xxx xxxx xxxxxx xxxx xxxxxxx xxxx (x.x. xxxxxxx x xxx-xxxx 00 xx xxxxxxxxxxxxx xxxx x xxxxx-xxxx 00, xxxx, xxxx xxxx/xxxxxxxxx, xxxxxx xxxxxxxx xx xxxxxxx). Xxxxxx xxxxxxxxxxxxx xxxxx xxxxxxxxxx xxxx xxx xxxxxx xxxxx xxx xxx xxxxxxxx xxxxx, xxx xxxxx',
+  '        xxxx xxxxxx xx xxxx xxxxx xxxxxx.',
+  '      • Xxxxxx xxxxxx/xxxxxxx/xxxxxxxxxx-xxxxx-xxxxxx xxxxxxx xxx xxxxxxxx xxxxx xxxxxx xxxxxx xxxxxxx xxxxxx; xxxxxx xxxxxxx xxxxxxx xxxxxxxxxx xxxxxxxxxxxxxxxxx.',
+  '      • Xxxx XX xxxxxx xxxxxxx (Xxxxxxxxxx Xxxx Xxxx xxxxxx; xxx xxxx xxxxxxxxx xxxxx 000 xxx xxxxxx xxx 0-xxxxxx xxxxx).',
+  '      • Xxxxxxx / Xxxxxx xxxxx xxxxxxxxxxx + xxxxxxxx xxxx xxxxxx + xxxxxxxxx xxxx + xxxxxx xxxxxx xxxxxxx + xxxx Xxxxxxx (xxxxxx) xxx Xxxxxxxxx xxxxxx xxxxxxxx xxx xxxxxxx.',
+  '      • Xxx xxxxxxxx Xxxxxx xxxx/xxxxxxxxxxx xxxxx, xxxxxxx/XX xxxxxx, xxx xxxxxx .xxxxxx/xxxxxx/xxxxxx xxxxxxx xxx / xxxxxx xxx 가가가 xx xxxxxxxxxxx.',
+  '  0. Xxxxxxx XXXXXX.xx xxx xxxxx/xxxxx-xxxx.xxx: XX xxx xxxxxxxx xx xxxxxxx xxxxxx xxxxx xx xxxxxx/xxxx, xxxxxx xxxxxx xxxxxxxxxx.',
+  '  0. Xxxx xx xxxx/xxxxxx-xxx-xxxxx. Xx XXX xxxxxx x xxx xxxxxx, xx XXX xxxx x xxxxxx XX, xx XXX xxxxx xx xxxx, xxxxx xxxx xx xxxx, xxx xxxx Xxxxx XX #00 xx Xxxxx xxxx xxxx-xxxxx xxx.',
+  '  0. Xxx xxxx xxxxx xxx xxx xxxxxx (xxxxx xxxxxxxxx xXXX/XXxx xxx xxxx xx xxxxxx), xxxxxx xx xxxx/xxxxxx-xxx-xxxxx, xxxx xxxxxx xxxx/xxxxxx-xxx-xxxxx, xxx xxxx xxx XxxXxx Xxxxxxx xxxxxx + Xxxxxxxxxx Xxxxx XX xx xxxx xx Xxxxx XX #00.',
+  '  0. Xxxx xxx xxxxxxxx xxxx xxx xxxx xxxxxxxxxx; Xxxxx 0 xx xxx xxxx xxxx.',
+  '• Hook failed',
+  '  └ plugin contents changed; hook approval required',
+  '• X’x xxxxx xxxxxx xxxxxx-xxxx xxx xxx xxxxxxxxxx’x xxxxxx xxxxx xxx Xxxxx 0. X’xx xxxxx xxx xxxxxx, xxxx, xxx xxxx xxxxxxx xxxxx, xxxx xxxxx xxx xxx Xxxxxx xxxxxxx xxxxxxxxxxxx xxxxxxx xxx xxxxxx xxxxx.',
+  '    ▸ Ran 3 commands',
+  '■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 12:18 PM.',
+  '› Ask Codex to do anything',
+  '  GPT-6.3 Astra medium · example-project · feat/example-branch · Context 12% used · 5h 0% left · weekly 26% left · Main [default]',
+  '  ← for agents · ? for shortcuts                                                                                                                                                                                                                     ⚠ 5 warnings · f2 to view',
+]
+const astraStop = new Date(2026, 11, 25, 8, 25, 34).getTime()
+const astraReset = new Date(2026, 11, 25, 12, 18).getTime()
+const astraBanner = astraTail.findIndex((line) => line.startsWith('■'))
+const astraAbove = astraTail.slice(0, astraBanner)
+const astraLimit = astraTail[astraBanner]!
+const astraBelow = astraTail.slice(astraBanner + 1)
+const usageStatus = '⚠ 5h limit: 3% left · resets at 12:18 PM · /status'
+const settled = detect('codex', astraTail, astraStop)
+
+test('the captured Codex limit screen is recognized and scheduled', async () => {
+  assert.ok(typeof settled !== 'string')
+  assert.equal(settled.strong, true)
+  assert.equal(settled.reset, astraReset)
+  now = astraStop
+  const f = await setup()
+  f.agents({ ...row, stateStartedAt: now })
+  f.lines(...astraTail)
+  await f.emit({ receivedAt: now })
+  await tick(astraReset - astraStop - 1)
+  assert.equal(f.sends().length, 0)
+  await tick(1)
+  assert.equal(f.sends().length, 1)
+})
+
+for (const status of [
+  usageStatus,
+  '⚠ weekly limit: 12% left · resets at 9:05 AM · /status',
+  '⚠ monthly limit: 0% left · resets at Dec 31st, 2026 9:05 AM · /status',
+  '⚠ weekly limit: 5% left · resets at Dec 28 9:05 AM · /status',
+]) {
+  const right = ' '.repeat(180) + status
+  for (const [place, lines] of [
+    ['below the banner', [astraLimit, status]],
+    ['right-aligned below the banner', [astraLimit, right]],
+    ['between blank rows below the banner', [astraLimit, '', right, '']],
+    ['on the banner row', [astraLimit + '     ' + status]],
+    ['above the banner', [status, astraLimit]],
+    ['right-aligned above the banner', [right, astraLimit]],
+    ['between blank rows above the banner', ['', right, '', astraLimit]],
+  ] as const) {
+    test('Codex usage status ' + place + ': ' + status, () => {
+      assert.deepEqual(detect('codex', [...astraAbove, ...lines, ...astraBelow], astraStop), settled)
+    })
+  }
+}
+
+for (const [name, above] of [
+  ['prompt', ['› ' + usageStatus, '']],
+  ['tool output', ['• Ran codex-status', '  └ ' + usageStatus]],
+  ['separated tool output', ['• Ran codex-status', '  └ ' + usageStatus, '']],
+] as const) {
+  test('a Codex usage status as the whole ' + name + ' keeps the banner recognized', () => {
+    const limit = detect('codex', [...above, codexStop, ...codexIdle], start)
+    assert.ok(typeof limit !== 'string')
+    assert.equal(limit.strong, true)
+  })
+}
+
+test('a Codex usage status that appears after the stop does not block delivery', async () => {
+  const f = await setup()
+  f.lines(...codexTool, codexStop, ...codexIdle)
+  await f.emit()
+  f.lines(...codexTool, codexStop + '   ' + usageStatus, ...codexIdle)
+  await tick(hour)
+  assert.equal(f.sends().length, 1)
+})
+
+for (const [name, lines, reason] of [
+  ['prose above the status', ['› explain', '• The CLI prints:', usageStatus, codexStop], 'quoted_banner'],
+  ['prose above the banner', ['› explain', '• The CLI prints:', codexStop, usageStatus], 'quoted_banner'],
+  ['an indented banner', ['› explain', usageStatus, '  ' + codexStop, usageStatus], 'quoted_banner'],
+  ['tool output', ['• Ran cat log', '  └ first', '    ' + codexStop, usageStatus], 'quoted_banner'],
+  ['no banner', ['› go', '', usageStatus], 'banner_unrecognized'],
+  ...[
+    '⚠ 5h limit: 3% left',
+    '⚠ 5h limit: 3% left · resets at 12:18 PM',
+    '⚠ 5h limit: 3% left · resets at noon · /status',
+    '⚠ 5h limit: 3% used · resets at 12:18 PM · /status',
+    '⚠ disk limit: 3% left · resets at 12:18 PM · /status',
+    '5h limit: 3% left · resets at 12:18 PM · /status',
+    '• ' + usageStatus,
+    usageStatus + ' for details',
+    '⚠ Something else happened',
+  ].map((other) => ['another row ' + other, ['› go', '', codexStop, other], 'banner_unrecognized'] as const),
+] as const) {
+  test('Codex usage status never authorizes ' + name, () => {
+    assert.equal(detect('codex', [...lines, ...codexIdle], start), reason)
+  })
+}
+for (const [name, idle] of [
+  ['on the prompt row', ['› ' + usageStatus, '? for shortcuts']],
+  ['padded on the prompt row', ['›     ' + usageStatus, '? for shortcuts']],
+  ['below the prompt', ['›', usageStatus, '? for shortcuts']],
+] as const) {
+  test('Codex usage status ' + name + ' counts as typed text', () => {
+    assert.equal(detect('codex', [codexStop, ...idle], start), 'layout_unrecognized')
+  })
+}
+
+const undrawn = [...codexTool, ...codexIdle]
+const unfinished = [...codexTool, codexStop]
+for (const [name, first] of [
+  ['banner', undrawn],
+  ['footer', unfinished],
+  ['screen', ['']],
+] as const) {
+  test('a ' + name + ' that is drawn late still schedules the resume', async () => {
+    const f = await setup()
+    f.lines(...first)
+    const stop = f.begin()
+    await tick(3000)
+    assert.equal(f.worker.logs.length, 0)
+    f.lines(...codexTool, codexStop, ...codexIdle)
+    await tick(2000)
+    await stop
+    assert.equal(f.worker.logs.length, 0)
+    await tick(hour)
+    assert.equal(f.sends().length, 1)
+  })
+}
+test('a screen without a limit is reread for five seconds and logged once', async () => {
+  const f = await setup()
+  f.lines(...undrawn)
+  const stop = f.begin()
+  await tick(4999)
+  assert.equal(f.worker.logs.length, 0)
+  await tick(1)
+  await stop
+  assert.equal(f.worker.logs.filter((line) => line.includes('Resume skipped')).length, 1)
+  assert.ok(f.worker.logs.some((line) => line.includes('codex banner_unrecognized')))
+  const reads = f.host.callsOf('terminal.read').length
+  assert.ok(reads > 2 && reads < 10)
+  assert.equal(timers.size, 0)
+  await tick(minute)
+  assert.equal(f.host.callsOf('terminal.read').length, reads)
+})
+test('a reopened session that is still being reread keeps its scheduled resume', async () => {
+  const f = await setup()
+  f.lines(...codexTool, codexStop, ...codexIdle)
+  await f.emit()
+  f.agents()
+  const lock = gate()
+  f.after(async (method) => {
+    if (method === 'agent.resume') await lock.wait
+  })
+  await tick(hour)
+  assert.equal(f.launches().length, 1)
+  f.agents({ ...row, terminalId: 'new', stateStartedAt: now })
+  f.lines(...undrawn)
+  const stop = f.begin({ terminalId: 'new', paneKey: 'new', sessionId: undefined, receivedAt: now })
+  await tick(100)
+  f.lines(...codexTool, codexStop, ...codexIdle)
+  lock.release()
+  await tick(5000)
+  await stop
+  assert.equal(f.sends().length, 1)
+})
+test('rereading stops at a quoted banner', async () => {
+  const f = await setup()
+  f.lines(...undrawn)
+  const stop = f.begin()
+  await tick(0)
+  f.lines('› explain', '• The message is:', codexStop, ...codexIdle)
+  await tick(1000)
+  await stop
+  assert.ok(f.worker.logs.some((line) => line.includes('codex quoted_banner')))
+  assert.equal(timers.size, 0)
+})
+for (const [name, patch] of [
+  ['session', { sessionId: 'other' }],
+  ['agent', { agent: 'claude' }],
+  ['state', { state: 'working' }],
+  ['stop', { stateStartedAt: start - 2001 }],
+] as const) {
+  test('a changed ' + name + ' ends the rereads', async () => {
+    const f = await setup()
+    f.lines(...undrawn)
+    const stop = f.begin()
+    await tick(0)
+    const reads = f.host.callsOf('terminal.read').length
+    f.agents({ ...row, ...patch })
+    f.lines(...codexTool, codexStop, ...codexIdle)
+    await tick(5000)
+    await stop
+    assert.equal(f.host.callsOf('terminal.read').length, reads)
+    assert.equal(timers.size, 0)
+    assert.deepEqual(f.worker.logs, [])
+  })
+}
+test('a session that starts working ends the rereads', async () => {
+  const f = await setup()
+  f.lines(...undrawn)
+  const stop = f.begin()
+  await tick(500)
+  const reads = f.host.callsOf('terminal.read').length
+  await f.emit({ state: 'working', receivedAt: now })
+  await stop
+  assert.equal(timers.size, 0)
+  await tick(5000)
+  assert.equal(f.host.callsOf('terminal.read').length, reads)
+})
