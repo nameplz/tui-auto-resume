@@ -34,6 +34,7 @@ export function settings(input: Record<string, unknown>) {
     fallback: integer('fallbackRetryMinutes', 10, 1) * 60000,
     wait: integer('maxWaitMinutes', 360, 1) * 60000,
     retries: integer('maxRetriesPerTerminal', 2, 0),
+    requireFocus: input.requireFocus === true,
   }
 }
 

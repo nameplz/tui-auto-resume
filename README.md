@@ -14,7 +14,11 @@ The worker uses the time zone in the banner or the local clock when the banner o
 
 The worker checks for a unique idle agent with the expected session and provider before and after reading the screen. It recognizes an empty input prompt and a matching footer. Codex can have one blank row between them. Claude Code can have one status line between the input frame and the footer. A status line that looks like a shell prompt or an approval question prevents delivery. Other custom layouts can cause skipped resumes. The agent's idle timestamp can shift by up to two seconds without dropping the job. Subagents can keep a session working after its main agent stops, so the first check also accepts a session that became idle between that stop and the status event. If Orca changes a terminal ID, the worker follows a single matching provider and session in the same workspace. It skips ambiguous matches. A missing terminal can reopen only if both agent and terminal lists confirm its absence. A newly started session has up to 12 readiness checks, 500 milliseconds apart.
 
-When a resume is due in another workspace, the status bar shows how many sessions are waiting for focus. The worker waits for you to focus that workspace, then checks the session and screen again. Waiting costs no retries and counts toward the original deadline. Resuming manually or cancelling the job stops the wait.
+By default, the worker tries to send a due resume without checking which workspace has focus. To make it wait until you focus the session's workspace, turn on **Wait for workspace focus before resuming** (`requireFocus`). Turning it off again releases the waiting sessions.
+
+Orca can still refuse the input. Orca 1.4.320 accepts plugin input only for terminals in the active workspace, so a resume that is due in another workspace waits for focus with either setting.
+
+When a resume starts to wait, the worker writes one log line and shows one notification. The status bar shows how many sessions are waiting. After you focus the workspace, the worker checks the session and screen again. Waiting costs no retries and counts toward the original deadline. Resuming manually or cancelling the job stops the wait.
 
 Orca exposes separate read and send operations. A pane can change after the last check. The worker cannot retract a send already submitted to Orca.
 

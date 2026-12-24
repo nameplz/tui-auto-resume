@@ -37,6 +37,7 @@ type Run = {
   launching?: Set<string>
   focusTimer?: ReturnType<typeof setTimeout>
   pending?: Job
+  announced?: boolean
 }
 
 const drift = 2000
@@ -229,6 +230,10 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
     return (await host.call('terminal.read', { terminalId, maxLines: 120 })).lines
   }
 
+  async function unfocused(job: Job) {
+    return config.requireFocus && !focused(job, await host.call('workspace.readContext'))
+  }
+
   async function deliver(job: Job, run: Run) {
     const { workspaceId, sessionId, agent } = job
     const { signal } = run.controller
@@ -270,7 +275,7 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
     const original = await identity(true)
     if (!valid() || original.kind === 'unsafe') return
     if (original.kind === 'idle' && !sameStop(original.since, job.stateStartedAt)) return
-    if (!focused(job, await host.call('workspace.readContext'))) return 'focus'
+    if (await unfocused(job)) return 'focus'
     if (!valid()) return
     run.pending = undefined
     if (!(await save()) || !valid()) return
@@ -319,7 +324,7 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
         job.stateStartedAt = current.since
         run.destination = undefined
       }
-      if (!focused(job, await host.call('workspace.readContext'))) return 'focus'
+      if (await unfocused(job)) return 'focus'
       if (revision !== changes) continue
       const name = scope(job)
       if (delivering.has(name) || !valid()) return
@@ -361,7 +366,7 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
         )
           return
         if (confirmed.since !== current.since) continue
-        if (!focused(job, await host.call('workspace.readContext'))) {
+        if (await unfocused(job)) {
           if (!signal.aborted) run.pending = job
           return 'focus'
         }
@@ -406,6 +411,16 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
     }
   }
 
+  function announce(job: Job, run: Run) {
+    if (run.announced) return
+    run.announced = true
+    const message = 'Resume waiting for focus: ' + job.agent
+    orca.log(message)
+    void host
+      .call('notifications.show', { title: 'TUI Auto Resume', body: message })
+      .catch(() => orca.log('Notification failed'))
+  }
+
   function park(job: Job, run: Run) {
     run.pending = job
     const remaining = job.createdAt + config.wait - Date.now()
@@ -442,6 +457,7 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
         if (result === 'retry') continue
         if (before !== focusChange && focused(job, focusChange?.context ?? null)) continue
         park(job, run)
+        announce(job, run)
         void save()
         return
       }
@@ -651,12 +667,16 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
       .then(async () => {
         const next = settings(await orca.settings.get())
         if (closed) return
+        const released = config.requireFocus && !next.requireFocus
         config = next
         for (const [terminal, run] of runs) {
           if (!config.enabled || (run.pending && !eligible(run.pending))) cancel(terminal)
           else if (run.pending && run.focusTimer !== undefined) {
-            clearTimeout(run.focusTimer)
-            park(run.pending, run)
+            if (released) wake(run.pending, run)
+            else {
+              clearTimeout(run.focusTimer)
+              park(run.pending, run)
+            }
           }
         }
         await save()
