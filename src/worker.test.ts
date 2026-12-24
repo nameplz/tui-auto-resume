@@ -94,6 +94,7 @@ async function setup(
     shared?: OrcaWorkerApi['storage']
     module?: typeof import('./worker')
     settings?: Record<string, JsonValue>
+    context?: PluginEvents['workspace.changed']['context']
     lookup?: () => Promise<Quota>
   } = {},
 ) {
@@ -102,7 +103,7 @@ async function setup(
     settings: { enabled: true, bufferSeconds: 0, fallbackRetryMinutes: 1, ...options.settings },
     storage: options.storage,
     results: {
-      'workspace.readContext': focused,
+      'workspace.readContext': options.context ?? focused,
       'workspace.list': {
         workspaces: [
           { id: 'listed', path: '/repo', hostId: 'local', kind: 'folder', name: 'repo', branch: null },
@@ -1325,10 +1326,12 @@ test('a standalone banner that becomes a quote cannot authorize delivery', async
   assert.deepEqual(f.sends(), [])
 })
 
+const waitingLogs = (f: Awaited<ReturnType<typeof setup>>) =>
+  f.worker.logs.filter((line) => line.includes('Resume waiting for focus: codex'))
 const away = { ...focused, workspaceId: 'other' }
 const byTerminal = { ...away, terminals: [{ id: 't1' }] }
 test('unfocused delivery waits without a debit until the terminal gains focus', async () => {
-  const f = await setup()
+  const f = await setup({ settings: { requireFocus: true } })
   f.host.respond('workspace.readContext', null)
   await f.emit()
   await tick(minute)
@@ -1396,6 +1399,8 @@ for (const message of [
     assert.ok(record(state) && Array.isArray(state.jobs) && state.jobs.length === 1)
     assert.deepEqual(state.budgets, [])
     assert.deepEqual(state.consumed, {})
+    assert.equal(waitingLogs(f).length, 1)
+    assert.equal(f.host.callsOf('notifications.show').length, 1)
     f.after(async () => {})
     await f.worker.emit('workspace.changed', { context: focused })
     await f.worker.emit('workspace.changed', { context: focused })
@@ -1433,7 +1438,7 @@ for (const code of [
 
 for (const reason of ['deadline', 'shorter deadline', 'working', 'clear', 'draft', 'changed turn']) {
   test('parked job stops on ' + reason, async () => {
-    const f = await setup({ settings: { maxWaitMinutes: 3 } })
+    const f = await setup({ settings: { maxWaitMinutes: 3, requireFocus: true } })
     f.host.respond('workspace.readContext', away)
     await f.emit()
     await tick(minute)
@@ -1459,7 +1464,10 @@ test('restored job remaps before parking and persists the new identity', async (
   const first = await setup()
   await first.emit()
   await first.worker.deactivate()
-  const f = await setup({ storage: JSON.parse(JSON.stringify(first.host.data().storage)) })
+  const f = await setup({
+    settings: { requireFocus: true },
+    storage: JSON.parse(JSON.stringify(first.host.data().storage)),
+  })
   f.agents({ ...row, terminalId: null }, { ...row, terminalId: 'next' })
   f.host.respond('workspace.readContext', away)
   await tick(minute)
@@ -1701,7 +1709,7 @@ for (const [agent, lines] of [
 }
 
 test('focus arriving during readContext is rechecked without a second event', async () => {
-  const f = await setup()
+  const f = await setup({ settings: { requireFocus: true } })
   f.host.respond('workspace.readContext', away)
   const lock = gate()
   f.after(async (method) => {
@@ -1716,20 +1724,75 @@ test('focus arriving during readContext is rechecked without a second event', as
   assert.equal(f.sends().length, 1)
 })
 
-test('a restart recovers a parked job and verifies focus again', async () => {
+test('an unfocused session receives the prompt at the due time by default', async () => {
   const f = await setup()
   f.host.respond('workspace.readContext', away)
   await f.emit()
-  await tick(minute)
-  await f.worker.deactivate()
-  const next = await setup({ storage: JSON.parse(JSON.stringify(f.host.data().storage)) })
-  await tick(0)
-  assert.equal(next.sends().length, 1)
-  assert.deepEqual(f.sends(), [])
+  await tick(minute - 1)
+  assert.equal(f.sends().length, 0)
+  await tick(1)
+  assert.equal(f.sends().length, 1)
+  assert.deepEqual(waitingLogs(f), [])
+  assert.deepEqual(f.host.callsOf('notifications.show'), [])
 })
 
+test('requireFocus announces a parked job once and delivers on focus', async () => {
+  const f = await setup({ settings: { requireFocus: true } })
+  f.host.respond('workspace.readContext', away)
+  await f.emit()
+  await tick(minute)
+  await f.api.settings.set('bufferSeconds', 1)
+  await tick(0)
+  await f.worker.emit('workspace.changed', { context: focused })
+  await tick(0)
+  assert.equal(f.sends().length, 0)
+  assert.equal(waitingLogs(f).length, 1)
+  assert.equal(f.host.callsOf('notifications.show').length, 1)
+  f.host.respond('workspace.readContext', focused)
+  await f.worker.emit('workspace.changed', { context: focused })
+  await tick(0)
+  assert.equal(f.sends().length, 1)
+  assert.equal(waitingLogs(f).length, 1)
+  assert.equal(f.host.callsOf('notifications.show').length, 1)
+})
+
+test('turning requireFocus off delivers a parked job', async () => {
+  const f = await setup({ settings: { requireFocus: true } })
+  f.host.respond('workspace.readContext', away)
+  await f.emit()
+  await tick(minute)
+  assert.equal(f.sends().length, 0)
+  await f.api.settings.set('requireFocus', false)
+  await tick(0)
+  assert.equal(f.sends().length, 1)
+})
+
+for (const requireFocus of [false, true]) {
+  test('a restart recovers a parked job with requireFocus ' + requireFocus, async () => {
+    const f = await setup({ settings: { requireFocus: true } })
+    f.host.respond('workspace.readContext', away)
+    await f.emit()
+    await tick(minute)
+    await f.worker.deactivate()
+    const next = await setup({
+      settings: { requireFocus },
+      storage: JSON.parse(JSON.stringify(f.host.data().storage)),
+      context: away,
+    })
+    await tick(0)
+    assert.equal(next.sends().length, requireFocus ? 0 : 1)
+    assert.equal(waitingLogs(next).length, requireFocus ? 1 : 0)
+    assert.equal(next.host.callsOf('notifications.show').length, requireFocus ? 1 : 0)
+    next.host.respond('workspace.readContext', focused)
+    await next.worker.emit('workspace.changed', { context: focused })
+    await tick(0)
+    assert.equal(next.sends().length, 1)
+    assert.deepEqual(f.sends(), [])
+  })
+}
+
 test('a slightly later row stamp can follow the event receipt without extending the deadline', async () => {
-  const f = await setup({ settings: { maxWaitMinutes: 2 } })
+  const f = await setup({ settings: { maxWaitMinutes: 2, requireFocus: true } })
   await tick(1500)
   f.agents({ ...row, stateStartedAt: now })
   f.host.respond('workspace.readContext', away)
@@ -1741,7 +1804,7 @@ test('a slightly later row stamp can follow the event receipt without extending 
 })
 
 test('losing focus during the provisional write restores the stop without attempting input', async () => {
-  const f = await setup()
+  const f = await setup({ settings: { requireFocus: true } })
   await f.emit()
   f.write(async (state) => {
     if (record(state) && Array.isArray(state.budgets) && state.budgets.length)
@@ -1768,7 +1831,7 @@ test('a stale reading below the limit does not authorize a banner without a rese
 })
 
 test('a same-stop cancellation with a slightly earlier event stamp clears a parked job', async () => {
-  const f = await setup()
+  const f = await setup({ settings: { requireFocus: true } })
   const mainAgent = { ...failure, stateStartedAt: start - 100 }
   f.host.respond('workspace.readContext', away)
   await f.emit({ mainAgent })
