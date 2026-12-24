@@ -115,6 +115,7 @@ async function setup(
       'terminal.read': { lines: screen, truncated: false },
       'terminal.sendText': { accepted: true },
       'agent.resume': { terminalId: 'new', started: true },
+      'workspace.open': { opened: true },
       'statusBar.update': { ok: true },
       'notifications.show': { delivered: true },
     },
@@ -1328,6 +1329,13 @@ test('a standalone banner that becomes a quote cannot authorize delivery', async
 
 const waitingLogs = (f: Awaited<ReturnType<typeof setup>>) =>
   f.worker.logs.filter((line) => line.includes('Resume waiting for focus: codex'))
+const activationLogs = (f: Awaited<ReturnType<typeof setup>>) =>
+  f.worker.logs.filter((line) => line.includes('Activating workspace for resume: codex'))
+function switchOnOpen(f: Awaited<ReturnType<typeof setup>>) {
+  f.after(async (method) => {
+    if (method === 'workspace.open') f.host.respond('workspace.readContext', focused)
+  })
+}
 const away = { ...focused, workspaceId: 'other' }
 const byTerminal = { ...away, terminals: [{ id: 't1' }] }
 test('unfocused delivery waits without a debit until the terminal gains focus', async () => {
@@ -1724,16 +1732,133 @@ test('focus arriving during readContext is rechecked without a second event', as
   assert.equal(f.sends().length, 1)
 })
 
-test('an unfocused session receives the prompt at the due time by default', async () => {
+test('a due resume activates its workspace once and then sends', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  switchOnOpen(f)
+  await f.emit()
+  await tick(minute - 1)
+  assert.deepEqual(f.host.callsOf('workspace.open'), [])
+  await tick(1)
+  assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: 'listed' }])
+  assert.equal(f.sends().length, 1)
+  assert.equal(activationLogs(f).length, 1)
+  assert.deepEqual(waitingLogs(f), [])
+  assert.deepEqual(f.host.callsOf('notifications.show'), [])
+})
+
+test('a focused workspace is not activated again', async () => {
+  const f = await setup()
+  await f.emit()
+  await tick(minute)
+  assert.equal(f.sends().length, 1)
+  assert.deepEqual(f.host.callsOf('workspace.open'), [])
+  assert.deepEqual(activationLogs(f), [])
+})
+
+test('the prompt waits until the activated workspace is in view', async () => {
   const f = await setup()
   f.host.respond('workspace.readContext', away)
   await f.emit()
-  await tick(minute - 1)
+  await tick(minute + 1000)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
   assert.equal(f.sends().length, 0)
-  await tick(1)
+  f.host.respond('workspace.readContext', focused)
+  await tick(500)
   assert.equal(f.sends().length, 1)
+})
+
+for (const reason of ['refused', 'ignored'] as const) {
+  test('an activation that is ' + reason + ' parks the job until focus', async () => {
+    const f = await setup({ settings: { maxRetriesPerTerminal: 1 } })
+    f.host.respond('workspace.readContext', away)
+    if (reason === 'refused')
+      f.after(async (method) => {
+        if (method === 'workspace.open') throw Object.assign(Error('no window'), { code: 'unavailable' })
+      })
+    await f.emit()
+    await tick(2 * minute)
+    assert.equal(f.host.callsOf('workspace.open').length, 1)
+    assert.equal(f.sends().length, 0)
+    assert.equal(waitingLogs(f).length, 1)
+    assert.equal(f.host.callsOf('notifications.show').length, 1)
+    const state = f.host.data().storage['resume.v2']
+    assert.ok(record(state) && Array.isArray(state.jobs) && state.jobs.length === 1)
+    assert.deepEqual(state.budgets, [])
+    f.host.respond('workspace.readContext', focused)
+    await f.worker.emit('workspace.changed', { context: focused })
+    await tick(0)
+    assert.equal(f.sends().length, 1)
+  })
+}
+
+for (const change of ['draft', 'session'] as const) {
+  test('a changed ' + change + ' never activates a workspace', async () => {
+    const f = await setup()
+    f.host.respond('workspace.readContext', away)
+    await f.emit()
+    if (change === 'draft') f.lines(banner, '› my draft', '? for shortcuts')
+    else f.agents({ ...row, sessionId: 'other' })
+    await tick(minute)
+    assert.deepEqual(f.host.callsOf('workspace.open'), [])
+    assert.deepEqual(f.sends(), [])
+  })
+  test('a ' + change + ' changed during activation prevents the send', async () => {
+    const f = await setup()
+    f.host.respond('workspace.readContext', away)
+    f.after(async (method) => {
+      if (method !== 'workspace.open') return
+      f.host.respond('workspace.readContext', focused)
+      if (change === 'draft') f.lines(banner, '› my draft', '? for shortcuts')
+      else f.agents({ ...row, sessionId: 'other' })
+    })
+    await f.emit()
+    await tick(2 * minute)
+    assert.equal(f.host.callsOf('workspace.open').length, 1)
+    assert.deepEqual(f.sends(), [])
+  })
+}
+
+test('resumes due together in two workspaces take turns', async () => {
+  const f = await setup()
+  const rows = [
+    { ...row, terminalId: 'a', sessionId: 'sa' },
+    { ...row, terminalId: 'b', sessionId: 'sb' },
+  ]
+  f.host.respond('workspace.readContext', away)
+  f.host.respond('workspace.list', {
+    workspaces: ['a', 'b'].map((id) => ({
+      id,
+      path: '/' + id,
+      hostId: 'local',
+      kind: 'folder',
+      name: id,
+      branch: null,
+    })),
+    truncated: false,
+  })
+  f.agents(...rows)
+  let view = ''
+  const sent: string[] = []
+  f.after(async (method) => {
+    if (method === 'workspace.open') {
+      const call = f.host.callsOf('workspace.open').at(-1)
+      assert.ok(record(call))
+      view = String(call.workspaceId)
+      f.host.respond('workspace.readContext', { ...focused, workspaceId: view })
+    }
+    if (method === 'terminal.sendText') {
+      const call = f.sends().at(-1)
+      assert.ok(record(call))
+      sent.push(call.terminalId + ' in ' + view)
+    }
+  })
+  for (const { terminalId, sessionId } of rows)
+    await f.emit({ terminalId, sessionId, paneKey: terminalId, workspaceListId: terminalId })
+  await tick(2 * minute)
+  assert.deepEqual(sent, ['a in a', 'b in b'])
+  assert.equal(f.host.callsOf('workspace.open').length, 2)
   assert.deepEqual(waitingLogs(f), [])
-  assert.deepEqual(f.host.callsOf('notifications.show'), [])
 })
 
 test('requireFocus announces a parked job once and delivers on focus', async () => {
@@ -1754,11 +1879,14 @@ test('requireFocus announces a parked job once and delivers on focus', async () 
   assert.equal(f.sends().length, 1)
   assert.equal(waitingLogs(f).length, 1)
   assert.equal(f.host.callsOf('notifications.show').length, 1)
+  assert.deepEqual(f.host.callsOf('workspace.open'), [])
+  assert.deepEqual(activationLogs(f), [])
 })
 
 test('turning requireFocus off delivers a parked job', async () => {
   const f = await setup({ settings: { requireFocus: true } })
   f.host.respond('workspace.readContext', away)
+  switchOnOpen(f)
   await f.emit()
   await tick(minute)
   assert.equal(f.sends().length, 0)
@@ -1780,7 +1908,8 @@ for (const requireFocus of [false, true]) {
       context: away,
     })
     await tick(0)
-    assert.equal(next.sends().length, requireFocus ? 0 : 1)
+    assert.equal(next.sends().length, 0)
+    assert.equal(next.host.callsOf('workspace.open').length, requireFocus ? 0 : 1)
     assert.equal(waitingLogs(next).length, requireFocus ? 1 : 0)
     assert.equal(next.host.callsOf('notifications.show').length, requireFocus ? 1 : 0)
     next.host.respond('workspace.readContext', focused)
