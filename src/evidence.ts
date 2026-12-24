@@ -64,6 +64,7 @@ const banners = {
 const codexOffer =
   /^you['’]ve hit your usage limit(?: for [\w.-]+\. switch to another model now,|\. (?:upgrade to (?:plus|pro)(?: to continue using codex)? \(https:\/\/chatgpt\.com\/explore\/(?:plus|pro)\),(?: visit https:\/\/chatgpt\.com\/settings\/usage to purchase more credits)?|visit https:\/\/chatgpt\.com\/settings\/usage to purchase more credits|to get more access now, send a request to your admin)) or$/i
 const codexSubagentStatus = /^• (?:Started|Interacted with|Completed|Interrupted) `\/root(?:\/[\w-]+)+`$/
+const codexCollapsedTool = /^ {4}[▸⌕] \S/
 const summary = /^[✻✽✶✳✢·] \p{L}+ for (?:\d+[hms] ){0,2}\d+[hms](?: · done [\p{L}\d\s,:.]+)?$/iu
 const unsafe =
   /^(?:➜|[$%#](?:\s|$))|allow command|approve|do you (?:want|trust)|proceed\?|esc to (?:cancel|interrupt)|\[y\/n\]/i
@@ -176,9 +177,16 @@ function origin(agent: Provider, lines: string[], at: number): Origin {
   while (rows.length && !rows.at(-1)) rows.pop()
   if (!rows.length) return 'turn'
   const marked = error.test(lines[at]!)
+  if (agent === 'codex' && marked && codexCollapsedTool.test(rows.at(-1)!)) return 'turn'
   if (agent === 'codex' && marked && !gap && codexSubagentStatus.test(rows.at(-1)!)) {
     const previous = rows.at(-2)
-    if (!previous || previous.startsWith('› ') || codexSubagentStatus.test(previous)) return 'turn'
+    if (
+      !previous ||
+      previous.startsWith('› ') ||
+      codexSubagentStatus.test(previous) ||
+      codexCollapsedTool.test(previous)
+    )
+      return 'turn'
     return 'quote'
   }
   const flush = /^\S/.test(lines[at]!)
