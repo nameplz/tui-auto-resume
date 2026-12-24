@@ -328,11 +328,12 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
         !launched.started ||
         !id(launched.terminalId) ||
         !valid() ||
-        runs.has(launched.terminalId) ||
+        runs.get(launched.terminalId)?.pending ||
         run.launching.has(launched.terminalId)
       )
         return
       run.launching = undefined
+      cancel(launched.terminalId)
       run.destination = terminalId = launched.terminalId
     }
 
@@ -558,8 +559,11 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
         return
       run.session = sessionId
       let lines = await read(terminalId)
-      if (!lines.some((line) => line.trim())) {
-        await pause(300, signal)
+      let limit = detect(agent, lines, createdAt)
+      for (const delay of [300, 700, 1000, 1500, 1500]) {
+        const blank = !lines.some((line) => line.trim())
+        if (!blank && limit !== 'banner_unrecognized' && limit !== 'footer_unrecognized') break
+        await pause(delay, signal)
         if (signal.aborted) return
         const same = (await agents(workspaceId)).filter((r) => r.terminalId === terminalId)
         if (
@@ -571,9 +575,9 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
         )
           return
         lines = await read(terminalId)
+        limit = detect(agent, lines, createdAt)
       }
       if (signal.aborted) return
-      const limit = detect(agent, lines, createdAt)
       function skip(reason: DetectionSkip | 'quota_unconfirmed' | 'quota_available') {
         const message = 'Resume skipped: ' + agent + ' ' + reason
         const now = Date.now()
