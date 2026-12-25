@@ -3174,3 +3174,156 @@ test('a session that starts working ends the rereads', async () => {
   await tick(5000)
   assert.equal(f.host.callsOf('terminal.read').length, reads)
 })
+
+const wrappedStop = new Date(2026, 11, 25, 16, 50, 8).getTime()
+const wrappedReset = new Date(2026, 11, 25, 17, 21).getTime()
+const wrappedLimit = [
+  '■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again',
+  'at 5:21 PM.',
+]
+const wrappedAbove = ['    ▸ 2 tool calls · Ran checks', '• Started `/root/manual_comments`']
+const wrappedBelow = [
+  '› Ask Codex to do anything',
+  '  GPT-6.3 Astra medium · example-project · feat/example-branch · Context 8% used · 5h 0% left · weekly 10% left · Main [default]',
+  '  ← for agents · ? for shortcuts                                                                                                                ⚠ 7 warnings · f2 to view',
+]
+const wrappedSettled = detect('codex', [...wrappedAbove, ...wrappedLimit, ...wrappedBelow], wrappedStop)
+
+test('wrapped Codex usage limit banner after a subagent start is recognized', () => {
+  assert.ok(typeof wrappedSettled !== 'string')
+  assert.equal(wrappedSettled.strong, true)
+  assert.equal(wrappedSettled.reset, wrappedReset)
+})
+
+for (const status of [
+  '⚠ weekly limit: 13% left · resets at 4:12 PM on 29 Dec · /status',
+  '⚠ weekly limit: 13% left · resets at 4:12 PM on 29 Dec 2026 · /status',
+  '⚠ weekly limit: 13% left · resets at 4:12 PM on Dec 29 · /status',
+  '⚠ weekly limit: 13% left · resets at 4:12 PM on Dec 29, 2026 · /status',
+  '⚠ weekly limit: 13% left · resets at 4:12 PM on Dec 29th, 2026 · /status',
+]) {
+  const right = ' '.repeat(120) + status
+  for (const [place, lines] of [
+    ['below the wrapped banner', [...wrappedLimit, right]],
+    ['above the wrapped banner', [right, ...wrappedLimit]],
+    ['inline on the wrapped banner', [wrappedLimit[0]!, wrappedLimit[1]! + '   ' + status]],
+  ] as const) {
+    test('Codex date-after-time usage status ' + place + ': ' + status, () => {
+      assert.deepEqual(detect('codex', [...wrappedAbove, ...lines, ...wrappedBelow], wrappedStop), wrappedSettled)
+    })
+  }
+}
+
+test('assistant prose containing approved does not veto a Codex limit or normal turn', () => {
+  const prose = '  Manual pair discard and the approved timeout-loop fix are implemented locally.'
+  assert.equal(
+    detect('codex', ['› Continue from where you left off.', '• Done.', prose, ...wrappedBelow], wrappedStop),
+    'banner_unrecognized',
+  )
+  const limit = detect('codex', ['• Done.', prose, '    ▸ Ran 3 commands', ...wrappedLimit, ...wrappedBelow], wrappedStop)
+  assert.ok(typeof limit !== 'string')
+  assert.equal(limit.strong, true)
+  assert.equal(limit.reset, wrappedReset)
+})
+
+for (const prompt of ['Approve command?', 'Do you want to approve?', 'Press y to approve']) {
+  test('real approval prompt still vetoes delivery: ' + prompt, () => {
+    assert.equal(detect('codex', [...wrappedAbove, ...wrappedLimit, prompt, ...wrappedBelow], wrappedStop), 'layout_unrecognized')
+  })
+}
+
+test('exhausted retry budget logs retry_limit_reached with 60s dedupe', async () => {
+  const f = await setup({ settings: { maxRetriesPerTerminal: 1 } })
+  await f.emit()
+  await tick(minute)
+  assert.equal(f.sends().length, 1)
+
+  f.agents({ ...row, stateStartedAt: now })
+  await f.emit({ receivedAt: now })
+  assert.equal(f.sends().length, 1)
+  assert.deepEqual(f.worker.logs, ['Resume skipped: codex retry_limit_reached'])
+
+  await tick(30_000)
+  f.agents({ ...row, stateStartedAt: now })
+  await f.emit({ receivedAt: now })
+  assert.equal(f.worker.logs.length, 1)
+
+  await tick(30_000)
+  f.agents({ ...row, stateStartedAt: now })
+  await f.emit({ receivedAt: now })
+  assert.equal(f.worker.logs.length, 2)
+})
+
+test('reset beyond maxWaitMinutes logs wait_exceeded', async () => {
+  const f = await setup({ settings: { maxWaitMinutes: 30 } })
+  f.lines('› go', "■ You’ve hit your usage limit. Try again at 5:21 PM.", ...codexIdle)
+  await f.emit()
+  assert.equal(f.sends().length, 0)
+  assert.deepEqual(f.worker.logs, ['Resume skipped: codex wait_exceeded'])
+})
+
+test('a normal non-failure Codex turn without outcome success resets the retry budget', async () => {
+  const f = await setup({ settings: { maxRetriesPerTerminal: 1 } })
+  await f.emit()
+  await tick(minute)
+  assert.equal(f.sends().length, 1)
+
+  await tick(minute)
+  f.agents({ ...row, stateStartedAt: now })
+  f.lines('› Continue from where you left off.', '• Done implementing the approved fix.', ...codexIdle)
+  const normalTurn = f.begin({ receivedAt: now })
+  await passRereads(normalTurn)
+
+  await tick(minute)
+  f.agents({ ...row, stateStartedAt: now })
+  f.lines(...screen)
+  await f.emit({ receivedAt: now })
+  await tick(minute)
+  assert.equal(f.sends().length, 2)
+})
+
+for (const [label, kind] of [
+  ['outcome failure', 'outcome'],
+  ['failed row', 'row'],
+] as const) {
+  test('a ' + label + ' stop with an unrecognized screen does not reset the retry budget', async () => {
+    const f = await setup({ settings: { maxRetriesPerTerminal: 1 } })
+    await f.emit()
+    await tick(minute)
+    assert.equal(f.sends().length, 1)
+
+    await tick(minute)
+    if (kind === 'row') f.failRow({ stateStartedAt: now })
+    else f.agents({ ...row, stateStartedAt: now })
+    f.lines('› Continue from where you left off.', '• Stopped unexpectedly.', ...codexIdle)
+    const patch =
+      kind === 'outcome'
+        ? { mainAgent: { state: 'done' as const, outcome: 'failure' as const, stateStartedAt: now } }
+        : {}
+    const failedTurn = f.begin({ ...patch, receivedAt: now })
+    await passRereads(failedTurn)
+
+    await tick(minute)
+    f.agents({ ...row, stateStartedAt: now })
+    f.lines(...screen)
+    await f.emit({ receivedAt: now })
+    await tick(minute)
+    assert.equal(f.sends().length, 1)
+    assert.ok(f.worker.logs.includes('Resume skipped: codex retry_limit_reached'))
+  })
+}
+
+test('an immediate repeat usage limit after auto-resume keeps loop protection', async () => {
+  const f = await setup({ settings: { maxRetriesPerTerminal: 1 } })
+  await f.emit()
+  await tick(minute)
+  assert.equal(f.sends().length, 1)
+
+  await tick(5000)
+  f.agents({ ...row, stateStartedAt: now })
+  f.lines(...screen)
+  await f.emit({ receivedAt: now })
+  await tick(minute)
+  assert.equal(f.sends().length, 1)
+  assert.ok(f.worker.logs.includes('Resume skipped: codex retry_limit_reached'))
+})
