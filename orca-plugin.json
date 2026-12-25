@@ -9,6 +9,7 @@
   "main": "src/worker.ts",
   "capabilities": [
     { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
     { "kind": "agent:read" },
     { "kind": "terminal:read" },
     { "kind": "agent:launch" },
@@ -60,6 +61,12 @@
         "type": "integer",
         "minimum": 0,
         "default": 2
+      },
+      {
+        "key": "requireFocus",
+        "title": "Wait for workspace focus before resuming",
+        "type": "boolean",
+        "default": false
       }
     ]
   }

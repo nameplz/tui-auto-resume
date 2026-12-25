@@ -43,6 +43,19 @@ async function tick(ms: number) {
   now = end
   await flush()
 }
+async function passRereads(handled: Promise<unknown>) {
+  let done = false
+  const result = handled.finally(() => {
+    done = true
+  })
+  while (!done) {
+    for (let n = 0; n < 5 && !done; n++) await flush()
+    const next = Math.min(...[...timers.values()].map((timer) => timer.at)) - now
+    if (done || next > 1500) break
+    await tick(next)
+  }
+  await result
+}
 function gate() {
   let release!: () => void
   const wait = new Promise<void>((resolve) => {
@@ -94,6 +107,7 @@ async function setup(
     shared?: OrcaWorkerApi['storage']
     module?: typeof import('./worker')
     settings?: Record<string, JsonValue>
+    context?: PluginEvents['workspace.changed']['context']
     lookup?: () => Promise<Quota>
   } = {},
 ) {
@@ -102,7 +116,7 @@ async function setup(
     settings: { enabled: true, bufferSeconds: 0, fallbackRetryMinutes: 1, ...options.settings },
     storage: options.storage,
     results: {
-      'workspace.readContext': focused,
+      'workspace.readContext': options.context ?? focused,
       'workspace.list': {
         workspaces: [
           { id: 'listed', path: '/repo', hostId: 'local', kind: 'folder', name: 'repo', branch: null },
@@ -114,6 +128,7 @@ async function setup(
       'terminal.read': { lines: screen, truncated: false },
       'terminal.sendText': { accepted: true },
       'agent.resume': { terminalId: 'new', started: true },
+      'workspace.open': { opened: true },
       'statusBar.update': { ok: true },
       'notifications.show': { delivered: true },
     },
@@ -188,14 +203,16 @@ async function setup(
     write(fn: (value: JsonValue) => Promise<void>) {
       beforeWrite = fn
     },
-    emit: (patch: Partial<Event> = {}) => worker.emit('agent.status.changed', { ...event, ...patch }),
+    begin: (patch: Partial<Event> = {}) => worker.emit('agent.status.changed', { ...event, ...patch }),
+    emit: (patch: Partial<Event> = {}) =>
+      passRereads(worker.emit('agent.status.changed', { ...event, ...patch })),
     // Orca's schemas have no `failed` state, so these two inject it past the mock host's checks.
     failRow(patch: Partial<typeof row> = {}) {
       host.respond('agents.list', { agents: [{ ...row, ...patch }] })
       failedRow = true
     },
     async emitFailed(patch: Partial<Event> = {}) {
-      await handler({ ...event, ...patch, state: 'failed' as Event['state'] })
+      await passRereads(Promise.resolve(handler({ ...event, ...patch, state: 'failed' as Event['state'] })))
     },
     lines: (...lines: string[]) => host.respond('terminal.read', { lines, truncated: false }),
     agents(...agents: unknown[]) {
@@ -284,7 +301,7 @@ test('no offline schedule for incidental text or unverified generic errors', asy
 test('session reset clock from a delayed snapshot', async () => {
   const f = await setup()
   f.lines(' ')
-  const stop = f.emit()
+  const stop = f.begin()
   await tick(100)
   f.lines("You've hit your session limit · resets 4pm", '›', '? for shortcuts')
   await tick(200)
@@ -394,7 +411,7 @@ test('settings apply to lookup, preserve scheduled due time, disable clears', as
       return unavailable
     },
   })
-  const stop = f.emit()
+  const stop = f.begin()
   await flush()
   await f.api.settings.set('fallbackRetryMinutes', 2)
   await flush()
@@ -823,7 +840,7 @@ test('delayed events retain their original deadline', async () => {
   f.after(async (method) => {
     if (method === 'terminal.read') await lock.wait
   })
-  const stop = f.emit({ mainAgent: failure })
+  const stop = f.begin({ mainAgent: failure })
   await tick(31_000)
   lock.release()
   await stop
@@ -1325,10 +1342,19 @@ test('a standalone banner that becomes a quote cannot authorize delivery', async
   assert.deepEqual(f.sends(), [])
 })
 
+const waitingLogs = (f: Awaited<ReturnType<typeof setup>>) =>
+  f.worker.logs.filter((line) => line.includes('Resume waiting for focus: codex'))
+const activationLogs = (f: Awaited<ReturnType<typeof setup>>) =>
+  f.worker.logs.filter((line) => line.includes('Activating workspace for resume: codex'))
+function switchOnOpen(f: Awaited<ReturnType<typeof setup>>) {
+  f.after(async (method) => {
+    if (method === 'workspace.open') f.host.respond('workspace.readContext', focused)
+  })
+}
 const away = { ...focused, workspaceId: 'other' }
 const byTerminal = { ...away, terminals: [{ id: 't1' }] }
 test('unfocused delivery waits without a debit until the terminal gains focus', async () => {
-  const f = await setup()
+  const f = await setup({ settings: { requireFocus: true } })
   f.host.respond('workspace.readContext', null)
   await f.emit()
   await tick(minute)
@@ -1396,6 +1422,8 @@ for (const message of [
     assert.ok(record(state) && Array.isArray(state.jobs) && state.jobs.length === 1)
     assert.deepEqual(state.budgets, [])
     assert.deepEqual(state.consumed, {})
+    assert.equal(waitingLogs(f).length, 1)
+    assert.equal(f.host.callsOf('notifications.show').length, 1)
     f.after(async () => {})
     await f.worker.emit('workspace.changed', { context: focused })
     await f.worker.emit('workspace.changed', { context: focused })
@@ -1433,7 +1461,7 @@ for (const code of [
 
 for (const reason of ['deadline', 'shorter deadline', 'working', 'clear', 'draft', 'changed turn']) {
   test('parked job stops on ' + reason, async () => {
-    const f = await setup({ settings: { maxWaitMinutes: 3 } })
+    const f = await setup({ settings: { maxWaitMinutes: 3, requireFocus: true } })
     f.host.respond('workspace.readContext', away)
     await f.emit()
     await tick(minute)
@@ -1459,7 +1487,10 @@ test('restored job remaps before parking and persists the new identity', async (
   const first = await setup()
   await first.emit()
   await first.worker.deactivate()
-  const f = await setup({ storage: JSON.parse(JSON.stringify(first.host.data().storage)) })
+  const f = await setup({
+    settings: { requireFocus: true },
+    storage: JSON.parse(JSON.stringify(first.host.data().storage)),
+  })
   f.agents({ ...row, terminalId: null }, { ...row, terminalId: 'next' })
   f.host.respond('workspace.readContext', away)
   await tick(minute)
@@ -1701,7 +1732,7 @@ for (const [agent, lines] of [
 }
 
 test('focus arriving during readContext is rechecked without a second event', async () => {
-  const f = await setup()
+  const f = await setup({ settings: { requireFocus: true } })
   f.host.respond('workspace.readContext', away)
   const lock = gate()
   f.after(async (method) => {
@@ -1716,11 +1747,48 @@ test('focus arriving during readContext is rechecked without a second event', as
   assert.equal(f.sends().length, 1)
 })
 
-test('a restart recovers a parked job and verifies focus again', async () => {
+test('a due resume activates its workspace once and then sends', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  switchOnOpen(f)
+  await f.emit()
+  await tick(minute - 1)
+  assert.deepEqual(f.host.callsOf('workspace.open'), [])
+  await tick(501)
+  assert.deepEqual(f.host.callsOf('workspace.open'), [{ workspaceId: 'listed' }])
+  assert.equal(f.sends().length, 1)
+  assert.equal(activationLogs(f).length, 1)
+  assert.deepEqual(waitingLogs(f), [])
+  assert.deepEqual(f.host.callsOf('notifications.show'), [])
+})
+
+test('a focused workspace is not activated again', async () => {
+  const f = await setup()
+  await f.emit()
+  await tick(minute)
+  assert.equal(f.sends().length, 1)
+  assert.deepEqual(f.host.callsOf('workspace.open'), [])
+  assert.deepEqual(activationLogs(f), [])
+})
+
+test('the prompt waits until the activated workspace is in view', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  await f.emit()
+  await tick(minute + 1000)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  assert.equal(f.sends().length, 0)
+  f.host.respond('workspace.readContext', focused)
+  await tick(500)
+  assert.equal(f.sends().length, 1)
+})
+
+test('a restart during activation keeps the job', async () => {
   const f = await setup()
   f.host.respond('workspace.readContext', away)
   await f.emit()
   await tick(minute)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
   await f.worker.deactivate()
   const next = await setup({ storage: JSON.parse(JSON.stringify(f.host.data().storage)) })
   await tick(0)
@@ -1728,8 +1796,307 @@ test('a restart recovers a parked job and verifies focus again', async () => {
   assert.deepEqual(f.sends(), [])
 })
 
+for (const reason of ['refused', 'ignored'] as const) {
+  test('an activation that is ' + reason + ' parks the job until focus', async () => {
+    const f = await setup({ settings: { maxRetriesPerTerminal: 1 } })
+    f.host.respond('workspace.readContext', away)
+    if (reason === 'refused')
+      f.after(async (method) => {
+        if (method === 'workspace.open') throw Object.assign(Error('no window'), { code: 'unavailable' })
+      })
+    await f.emit()
+    await tick(2 * minute)
+    assert.equal(f.host.callsOf('workspace.open').length, 1)
+    assert.equal(f.sends().length, 0)
+    assert.equal(waitingLogs(f).length, 1)
+    assert.equal(f.host.callsOf('notifications.show').length, 1)
+    const state = f.host.data().storage['resume.v2']
+    assert.ok(record(state) && Array.isArray(state.jobs) && state.jobs.length === 1)
+    assert.deepEqual(state.budgets, [])
+    f.host.respond('workspace.readContext', focused)
+    await f.worker.emit('workspace.changed', { context: focused })
+    await tick(0)
+    assert.equal(f.sends().length, 1)
+  })
+}
+
+for (const change of ['draft', 'session'] as const) {
+  test('a changed ' + change + ' never activates a workspace', async () => {
+    const f = await setup()
+    f.host.respond('workspace.readContext', away)
+    await f.emit()
+    if (change === 'draft') f.lines(banner, '› my draft', '? for shortcuts')
+    else f.agents({ ...row, sessionId: 'other' })
+    await tick(minute)
+    assert.deepEqual(f.host.callsOf('workspace.open'), [])
+    assert.deepEqual(f.sends(), [])
+  })
+  test('a ' + change + ' changed during activation prevents the send', async () => {
+    const f = await setup()
+    f.host.respond('workspace.readContext', away)
+    f.after(async (method) => {
+      if (method !== 'workspace.open') return
+      f.host.respond('workspace.readContext', focused)
+      if (change === 'draft') f.lines(banner, '› my draft', '? for shortcuts')
+      else f.agents({ ...row, sessionId: 'other' })
+    })
+    await f.emit()
+    await tick(2 * minute)
+    assert.equal(f.host.callsOf('workspace.open').length, 1)
+    assert.deepEqual(f.sends(), [])
+  })
+}
+
+test('resumes due together in two workspaces take turns', async () => {
+  const f = await setup()
+  const rows = [
+    { ...row, terminalId: 'a', sessionId: 'sa' },
+    { ...row, terminalId: 'b', sessionId: 'sb' },
+  ]
+  f.host.respond('workspace.readContext', away)
+  f.host.respond('workspace.list', {
+    workspaces: ['a', 'b'].map((id) => ({
+      id,
+      path: '/' + id,
+      hostId: 'local',
+      kind: 'folder',
+      name: id,
+      branch: null,
+    })),
+    truncated: false,
+  })
+  f.agents(...rows)
+  let view = ''
+  const sent: string[] = []
+  f.after(async (method) => {
+    if (method === 'workspace.open') {
+      const call = f.host.callsOf('workspace.open').at(-1)
+      assert.ok(record(call))
+      setTimeout(() => {
+        view = String(call.workspaceId)
+        f.host.respond('workspace.readContext', { ...focused, workspaceId: view })
+      }, 700)
+    }
+    if (method === 'terminal.sendText') {
+      const call = f.sends().at(-1)
+      assert.ok(record(call))
+      sent.push(call.terminalId + ' in ' + view)
+    }
+  })
+  for (const { terminalId, sessionId } of rows)
+    await f.emit({ terminalId, sessionId, paneKey: terminalId, workspaceListId: terminalId })
+  await tick(2 * minute)
+  assert.deepEqual(sent, ['a in a', 'b in b'])
+  assert.equal(f.host.callsOf('workspace.open').length, 2)
+  assert.deepEqual(waitingLogs(f), [])
+})
+
+test('a terminal reissued during activation receives the prompt', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  f.after(async (method) => {
+    if (method !== 'workspace.open') return
+    f.agents({ ...row, terminalId: 'reissued' })
+    f.host.respond('workspace.readContext', focused)
+  })
+  await f.emit()
+  await tick(2 * minute)
+  assert.deepEqual(
+    f.sends().map((s) => record(s) && s.terminalId),
+    ['reissued'],
+  )
+})
+
+test('the idle event of a reopened session does not cancel its activation', async () => {
+  const f = await setup()
+  await f.emit()
+  f.agents()
+  f.host.respond('workspace.readContext', away)
+  f.after(async (method) => {
+    if (method === 'agent.resume') f.agents({ ...row, terminalId: 'new', stateStartedAt: now })
+  })
+  await tick(minute)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  await f.emit({ terminalId: 'new', paneKey: 'new', receivedAt: now })
+  f.host.respond('workspace.readContext', focused)
+  await tick(500)
+  assert.equal(f.launches().length, 1)
+  assert.deepEqual(
+    f.sends().map((s) => record(s) && s.terminalId),
+    ['new'],
+  )
+})
+
+test('a failed focus reading during activation does not drop the job', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  let opened = false
+  f.after(async (method) => {
+    if (method === 'workspace.open') opened = true
+    if (method === 'workspace.readContext' && opened) throw Error('unavailable')
+  })
+  await f.emit()
+  await tick(minute + 1000)
+  assert.equal(f.sends().length, 0)
+  f.after(async () => {})
+  f.host.respond('workspace.readContext', focused)
+  await tick(500)
+  assert.equal(f.sends().length, 1)
+})
+
+test('leaving the activated workspace parks the job without activating it again', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  f.after(async (method) => {
+    if (method === 'workspace.open') f.host.respond('workspace.readContext', focused)
+    if (method !== 'terminal.sendText') return
+    f.host.respond('workspace.readContext', away)
+    throw Object.assign(Error('terminal is outside the active worktree'), { code: 'action_failed' })
+  })
+  await f.emit()
+  await tick(2 * minute)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  assert.equal(f.sends().length, 1)
+  assert.equal(waitingLogs(f).length, 1)
+})
+
+test('turning requireFocus off during a focus check still delivers', async () => {
+  const f = await setup({ settings: { requireFocus: true } })
+  f.host.respond('workspace.readContext', away)
+  const lock = gate()
+  f.after(async (method) => {
+    if (method === 'workspace.readContext') await lock.wait
+  })
+  await f.emit()
+  await tick(minute)
+  await f.api.settings.set('requireFocus', false)
+  await tick(0)
+  switchOnOpen(f)
+  lock.release()
+  await tick(500)
+  assert.equal(f.sends().length, 1)
+})
+
+test('repeated idle events do not activate or announce a parked job again', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  await f.emit()
+  await tick(2 * minute)
+  for (let n = 0; n < 3; n++) {
+    await f.emit({ receivedAt: now })
+    await tick(minute)
+  }
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  assert.equal(waitingLogs(f).length, 1)
+  assert.equal(f.host.callsOf('notifications.show').length, 1)
+  f.host.respond('workspace.readContext', focused)
+  await f.worker.emit('workspace.changed', { context: focused })
+  await tick(0)
+  assert.equal(f.sends().length, 1)
+})
+
+test('a setting changed during activation does not drop the job', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  await f.emit()
+  await tick(minute)
+  await f.api.settings.set('bufferSeconds', 1)
+  await tick(0)
+  f.host.respond('workspace.readContext', focused)
+  await tick(500)
+  assert.equal(f.sends().length, 1)
+})
+
+test('turning requireFocus on stops an activation that is still queued', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', away)
+  f.agents(row, { ...row, terminalId: 't2', sessionId: 's2' })
+  await f.emit()
+  await f.emit({ terminalId: 't2', sessionId: 's2', paneKey: 'p2' })
+  await tick(minute)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  await f.api.settings.set('requireFocus', true)
+  await tick(minute)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  assert.equal(waitingLogs(f).length, 2)
+})
+
+test('a stuck activation does not delay a resume that is already in view', async () => {
+  const f = await setup()
+  f.host.respond('workspace.readContext', byTerminal)
+  f.agents({ ...row, terminalId: 't2', sessionId: 's2' }, row)
+  f.after((method) => (method === 'workspace.open' ? new Promise(() => {}) : Promise.resolve()))
+  await f.emit({ terminalId: 't2', sessionId: 's2', paneKey: 'p2' })
+  await f.emit()
+  await tick(minute)
+  assert.equal(f.host.callsOf('workspace.open').length, 1)
+  assert.deepEqual(
+    f.sends().map((s) => record(s) && s.terminalId),
+    ['t1'],
+  )
+})
+
+test('requireFocus announces a parked job once and delivers on focus', async () => {
+  const f = await setup({ settings: { requireFocus: true } })
+  f.host.respond('workspace.readContext', away)
+  await f.emit()
+  await tick(minute)
+  await f.api.settings.set('bufferSeconds', 1)
+  await tick(0)
+  await f.worker.emit('workspace.changed', { context: focused })
+  await tick(0)
+  assert.equal(f.sends().length, 0)
+  assert.equal(waitingLogs(f).length, 1)
+  assert.equal(f.host.callsOf('notifications.show').length, 1)
+  f.host.respond('workspace.readContext', focused)
+  await f.worker.emit('workspace.changed', { context: focused })
+  await tick(0)
+  assert.equal(f.sends().length, 1)
+  assert.equal(waitingLogs(f).length, 1)
+  assert.equal(f.host.callsOf('notifications.show').length, 1)
+  assert.deepEqual(f.host.callsOf('workspace.open'), [])
+  assert.deepEqual(activationLogs(f), [])
+})
+
+test('turning requireFocus off delivers a parked job', async () => {
+  const f = await setup({ settings: { requireFocus: true } })
+  f.host.respond('workspace.readContext', away)
+  switchOnOpen(f)
+  await f.emit()
+  await tick(minute)
+  assert.equal(f.sends().length, 0)
+  await f.api.settings.set('requireFocus', false)
+  await tick(500)
+  assert.equal(f.sends().length, 1)
+})
+
+for (const requireFocus of [false, true]) {
+  test('a restart recovers a parked job with requireFocus ' + requireFocus, async () => {
+    const f = await setup({ settings: { requireFocus: true } })
+    f.host.respond('workspace.readContext', away)
+    await f.emit()
+    await tick(minute)
+    await f.worker.deactivate()
+    const next = await setup({
+      settings: { requireFocus },
+      storage: JSON.parse(JSON.stringify(f.host.data().storage)),
+      context: away,
+    })
+    await tick(0)
+    assert.equal(next.sends().length, 0)
+    assert.equal(next.host.callsOf('workspace.open').length, requireFocus ? 0 : 1)
+    assert.equal(waitingLogs(next).length, requireFocus ? 1 : 0)
+    assert.equal(next.host.callsOf('notifications.show').length, requireFocus ? 1 : 0)
+    next.host.respond('workspace.readContext', focused)
+    await next.worker.emit('workspace.changed', { context: focused })
+    await tick(500)
+    assert.equal(next.sends().length, 1)
+    assert.deepEqual(f.sends(), [])
+  })
+}
+
 test('a slightly later row stamp can follow the event receipt without extending the deadline', async () => {
-  const f = await setup({ settings: { maxWaitMinutes: 2 } })
+  const f = await setup({ settings: { maxWaitMinutes: 2, requireFocus: true } })
   await tick(1500)
   f.agents({ ...row, stateStartedAt: now })
   f.host.respond('workspace.readContext', away)
@@ -1741,7 +2108,7 @@ test('a slightly later row stamp can follow the event receipt without extending 
 })
 
 test('losing focus during the provisional write restores the stop without attempting input', async () => {
-  const f = await setup()
+  const f = await setup({ settings: { requireFocus: true } })
   await f.emit()
   f.write(async (state) => {
     if (record(state) && Array.isArray(state.budgets) && state.budgets.length)
@@ -1768,7 +2135,7 @@ test('a stale reading below the limit does not authorize a banner without a rese
 })
 
 test('a same-stop cancellation with a slightly earlier event stamp clears a parked job', async () => {
-  const f = await setup()
+  const f = await setup({ settings: { requireFocus: true } })
   const mainAgent = { ...failure, stateStartedAt: start - 100 }
   f.host.respond('workspace.readContext', away)
   await f.emit({ mainAgent })
@@ -2540,3 +2907,270 @@ for (const drift of [-2001, -2000, -1, 1, 2000, 2001]) {
     })
   }
 }
+
+const astraTail = [
+  '› Xxxxx 0: Xxxxxxxxx 가가가 (Xxx Xxxx) xxx-xx-xxx xx xxxx/xxxxxx-xxx-xxxxx (XXXX 0xxx0xx, Xxxxx 0 가가가 가가가가 가가가 xxxxxxxx). Xxxxxx xxxxx xxxxxxxxxxxx xxxxxxxx: 0. Xxxx xxx xxxxxx ~/.xxxxx/xxxxxxx/xxxxx/xxxxxx-xxxxxx/xxxxxx/0.0.0/xxxxxx/xxxxxx-xxxx/XX…',
+  '  ──────────────────  ───────────────────────────────────────────────────────────────────────────────────────────────────────────',
+  '   Xxxxxxxxx 가가가    Xxxxxxxxx xxxxxxxxxxxxx xxxx xxx xxxx xxxxxxxxx. Xx xxxxxx xxxxxxxxxxx xxxxxxxx.',
+  '  ### Xxxxxxxxxxxx',
+  '   Xxxxx                      Xxxxxx',
+  '  ━━━━━━━━━━━━━━━━━━━━━━━━━  ━━━━━━━━━━━━━━━━━━━━',
+  '   xxx xxx xxxxxx             ✅ Xxxxxx',
+  '  ─────────────────────────  ────────────────────',
+  '   Xxxxxx xxxx xxxxx          ✅ 000',
+  '  ─────────────────────────  ────────────────────',
+  '   Xxxxxxx xxxxxx             ✅ 00',
+  '  ─────────────────────────  ────────────────────',
+  '   XxxXxxxxx xxxxxxxxx        ✅ 0/0',
+  '  ─────────────────────────  ────────────────────',
+  '   Xxxxx xxxxxxxxx            ✅ 0/0',
+  '  ─────────────────────────  ────────────────────',
+  '   Xxxxxxx xxxxxxxx           ✅ 0/0',
+  '  ─────────────────────────  ────────────────────',
+  '   Xxxxxx xxxx xxxxxxxxxxx    ✅ 0,000 xxxxxxxxx',
+  '  ─────────────────────────  ────────────────────',
+  '   XxxXxx Xxxxxxx             ✅ Xxxxxx',
+  '  ─────────────────────────  ────────────────────',
+  '   Xxxxxxxxxx Xxxxx           ✅ Xxxxxx',
+  '  Xxx xxx-xxxxxx xxxxxxx xxxxx xxxxxxx xxxxxxx xxxxxx xxxxxxxx. Xxxx xxxxxx xxx xxxxxx xxxxxxx xxxx xxxxxxxxx.',
+  '  Xxx Xxxxxx xxxxxxx xxxx xxxxxxxxx xxx xxxx xxxxx xxx xxxxxxxx xxxx xxx xx xxxxxxxxx xxxxx xx xxxxx. Xxxxxx Xxxxxxxxxx xxxxxxx xxxxxxx xxxxxxxxxx.',
+  '  ### Xxxxxxxx',
+  '  Xxxxx XX #00 xxxxxxx Xxxxx xxxx xxxx-xxxxx xxxxxxxx. Xxx xxxxxxx xxxx xx xxxxx. Xxxx xx xxxxxxxxx.',
+  '  Xxx xxxxxxxxxxx xxxxx xxxxxxx xxxxx xxxxxxxx-xxx xxxxxxxxx, xxx xxxxxxxxx. XX xxxxxx xx xxxxx xxxxx xx xxxxxxxxx Xxxxxxxxx xxxx-xxxxxx xxxxxx xxxxxxx.',
+  '  Xxxxxxxx xxxxxxx xxxx xxx xxxx xxx Xxxxx 0 — 가가가.',
+  '• Context compacted · 59s',
+  '› Xxxxx 0: Xxxxxxxxx 가가가 (Xxxxxxxxx) xxx-xx-xxx xx xxxx/xxxxxx-xxx-xxxxx (XXXX xx00x0x, Xxxxx 0 가가가 xxxxxxxx).',
+  '  Xxxxxx xxxxx xxxxxxxxxxxx xxxxxxxx:',
+  '  0. Xxxx xxx xxxxxx ~/.xxxxx/xxxxxxx/xxxxx/xxxxxx-xxxxxx/xxxxxx/0.0.0/xxxxxx/xxxxxx-xxxx/XXXXX.xx xxx xxxxxxxxxx/xxxxx-xxxxx.xx.',
+  '  0. Xxxx /xxx/xxxxx-xxxxxx-xxxx/xxxx.xx (xxxxxxxxxx xxxxxxx 0.0 가가가: xxxxxxxx xxxxxx, xxxxxxxxxxxx xxxxx, xxxxx xxxxxxx, xxxxxx xxxxxx xxxx xxxx xxx xxxx, xxxxxxx xxxxx, xxxxxxxx xxxxxxxx; xxxx xxxxxx xxxxx, xxxxx xxxxx, xxxxxxx 0 xxxx xxxxxxxxx, xxx',
+  '     Xxxxxxxxxx Xxxx Xxxx XX xxxxx xxxxxx) xxx xxxxxxx xxxx xxxxxx xxxxxxx (/xxx/xxxxx-xxxxxx-xxxx/xxxxx-xxxxxx-xxxxxxx-xxxxx.xxx xxx /xxx/xxxxx-xxxxxx-xxxx/xxxxx-xxxxxx-xxxxxxxxx-xxxxx.xxx, xxxxxx-xxxx xxxxx 가가가). Xxxxxxxxxx xxxxx xxx xxxxxxx xx xxxx',
+  "     xxxxxx: xxx xxxxxx xxxx (가가 · 가가가, xxxxxx xxxxx xxxx xxx xxxx xxxx, 가가가 00 가가가 가가 00 가가가가 가가가가), xxx xxxxx xxxxxxxxxxxx' xxxxx xxx xxxxxxxx xx xxx xxxxxx (가가, 가가 / 가가가 / 가가 가), xxxx xxxx xxx 가 가가 xx xxx xxxxxx xxxx xxx",
+  '     가 가 가 xxx 가가가 xxxxxxx, xxx xxxxx xxxxx (0가가가 / 0 xxxxx, 가가 가가, 가가 가가), xxxx xxxxx xxx xxxxxx, xxx xxxxxx. Xxxxx xxxxxx xxxxxxxx xxxx /xxx/xxxxx-xxxxxx-xxxx/.',
+  '  0. Xxxxxxxxx 가가가 xxxxxxxxxx xxxxxx xxxxx, xxxxxxxxxxx Xxxxxx/XX, xxx xxxx XX:',
+  '      • Xxxx xxxxx xxxxxx xxxxxxxxxx xxxxx/xxxxx-xxxx.xxx xxxxxx xxxxxxxxxx xxxxxxx xxxxxxxxxxx/, xxxx/, xxx xxxx/xxxxx/.',
+  '      • Xxxxxxxx xx xxxxxxxxxxx/xxx/xxxxx.xx xxxxx Xxxxx 0 xxxxx: 0-0 xxxxxxx, xxx xxxxxx xx xxx xxxxxxxx xxx xxxxx xxxxx xxx xxxxx xx 00 xx xxxxx xxx xxxxxx xx 00 xx xxxxxx (xx XX xxxxx), xxxxxx xxxxxxxx xxx xxxxx.',
+  '      • 0 xxxxxx; xx xxxx xxxxx xxxxxxxxxxxx xxxxxx 가 가 가 xx 가가가 xxxxxxxxxxxxxx. Xxxxxxx xxxxx xx xxxxxxxxxxxx, xxxxxxxx xxxxx xxxxxxxx xxx xxxxxxxxxxx xxxxxx xxxx xxx xxxxx. Xxxxx 00 xxxxxxx xx x xxxxx, xxxxxxxxxxxx xxx xxxx xxx xxxxx xxx xxxxxxxxxxxxx',
+  '        xxxxx.',
+  '      • Xxxxxxx xxx xxxxx: xxx xxxx 00 = 0 xxxxxx, xxx = 0 xxxxxx, xxxx = 0 xxxxx, xxxx = 0 xxxxxx; xxx xxx 0 xxxxxx xxx xxxxxx xxxxxxx (xxxx xxxxxxx xxxxxxxxxxxxxxxxx).',
+  '      • Xx xxxxx xx xxxxxxx, xxx xx xxxxx, xxxxxx xxxx, xx xxxxxxxxx. Xxxxxx xxx xxxxx xxxx xx xxxxxxxx xx xxxxxx.',
+  "      • Xxx xxxxxx'x xxxx-xxxx xxxx xxx xxx xxxxxxxxx xxxx xxx xxxxxx; xxxxxxxxxxxx' xxxxx xxx xxxxxx. Xxx-xxxxxx xxxxxxxxxx xxxx xxxxx xxxx xxx xxxx xxxx xx xxxx xxxxx xxxxxx xxxxxx, xxxxxxxxx xx xxxxxxxxxx.",
+  '      • Xxx xxxx xxxxxx xxxx xxxxxxx xxxx (x.x. xxxxxxx x xxx-xxxx 00 xx xxxxxxxxxxxxx xxxx x xxxxx-xxxx 00, xxxx, xxxx xxxx/xxxxxxxxx, xxxxxx xxxxxxxx xx xxxxxxx). Xxxxxx xxxxxxxxxxxxx xxxxx xxxxxxxxxx xxxx xxx xxxxxx xxxxx xxx xxx xxxxxxxx xxxxx, xxx xxxxx',
+  '        xxxx xxxxxx xx xxxx xxxxx xxxxxx.',
+  '      • Xxxxxx xxxxxx/xxxxxxx/xxxxxxxxxx-xxxxx-xxxxxx xxxxxxx xxx xxxxxxxx xxxxx xxxxxx xxxxxx xxxxxxx xxxxxx; xxxxxx xxxxxxx xxxxxxx xxxxxxxxxx xxxxxxxxxxxxxxxxx.',
+  '      • Xxxx XX xxxxxx xxxxxxx (Xxxxxxxxxx Xxxx Xxxx xxxxxx; xxx xxxx xxxxxxxxx xxxxx 000 xxx xxxxxx xxx 0-xxxxxx xxxxx).',
+  '      • Xxxxxxx / Xxxxxx xxxxx xxxxxxxxxxx + xxxxxxxx xxxx xxxxxx + xxxxxxxxx xxxx + xxxxxx xxxxxx xxxxxxx + xxxx Xxxxxxx (xxxxxx) xxx Xxxxxxxxx xxxxxx xxxxxxxx xxx xxxxxxx.',
+  '      • Xxx xxxxxxxx Xxxxxx xxxx/xxxxxxxxxxx xxxxx, xxxxxxx/XX xxxxxx, xxx xxxxxx .xxxxxx/xxxxxx/xxxxxx xxxxxxx xxx / xxxxxx xxx 가가가 xx xxxxxxxxxxx.',
+  '  0. Xxxxxxx XXXXXX.xx xxx xxxxx/xxxxx-xxxx.xxx: XX xxx xxxxxxxx xx xxxxxxx xxxxxx xxxxx xx xxxxxx/xxxx, xxxxxx xxxxxx xxxxxxxxxx.',
+  '  0. Xxxx xx xxxx/xxxxxx-xxx-xxxxx. Xx XXX xxxxxx x xxx xxxxxx, xx XXX xxxx x xxxxxx XX, xx XXX xxxxx xx xxxx, xxxxx xxxx xx xxxx, xxx xxxx Xxxxx XX #00 xx Xxxxx xxxx xxxx-xxxxx xxx.',
+  '  0. Xxx xxxx xxxxx xxx xxx xxxxxx (xxxxx xxxxxxxxx xXXX/XXxx xxx xxxx xx xxxxxx), xxxxxx xx xxxx/xxxxxx-xxx-xxxxx, xxxx xxxxxx xxxx/xxxxxx-xxx-xxxxx, xxx xxxx xxx XxxXxx Xxxxxxx xxxxxx + Xxxxxxxxxx Xxxxx XX xx xxxx xx Xxxxx XX #00.',
+  '  0. Xxxx xxx xxxxxxxx xxxx xxx xxxx xxxxxxxxxx; Xxxxx 0 xx xxx xxxx xxxx.',
+  '• Hook failed',
+  '  └ plugin contents changed; hook approval required',
+  '• X’x xxxxx xxxxxx xxxxxx-xxxx xxx xxx xxxxxxxxxx’x xxxxxx xxxxx xxx Xxxxx 0. X’xx xxxxx xxx xxxxxx, xxxx, xxx xxxx xxxxxxx xxxxx, xxxx xxxxx xxx xxx Xxxxxx xxxxxxx xxxxxxxxxxxx xxxxxxx xxx xxxxxx xxxxx.',
+  '    ▸ Ran 3 commands',
+  '■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 12:18 PM.',
+  '› Ask Codex to do anything',
+  '  GPT-6.3 Astra medium · example-project · feat/example-branch · Context 12% used · 5h 0% left · weekly 26% left · Main [default]',
+  '  ← for agents · ? for shortcuts                                                                                                                                                                                                                     ⚠ 5 warnings · f2 to view',
+]
+const astraStop = new Date(2026, 11, 25, 8, 25, 34).getTime()
+const astraReset = new Date(2026, 11, 25, 12, 18).getTime()
+const astraBanner = astraTail.findIndex((line) => line.startsWith('■'))
+const astraAbove = astraTail.slice(0, astraBanner)
+const astraLimit = astraTail[astraBanner]!
+const astraBelow = astraTail.slice(astraBanner + 1)
+const usageStatus = '⚠ 5h limit: 3% left · resets at 12:18 PM · /status'
+const settled = detect('codex', astraTail, astraStop)
+
+test('the captured Codex limit screen is recognized and scheduled', async () => {
+  assert.ok(typeof settled !== 'string')
+  assert.equal(settled.strong, true)
+  assert.equal(settled.reset, astraReset)
+  now = astraStop
+  const f = await setup()
+  f.agents({ ...row, stateStartedAt: now })
+  f.lines(...astraTail)
+  await f.emit({ receivedAt: now })
+  await tick(astraReset - astraStop - 1)
+  assert.equal(f.sends().length, 0)
+  await tick(1)
+  assert.equal(f.sends().length, 1)
+})
+
+for (const status of [
+  usageStatus,
+  '⚠ weekly limit: 12% left · resets at 9:05 AM · /status',
+  '⚠ monthly limit: 0% left · resets at Dec 31st, 2026 9:05 AM · /status',
+  '⚠ weekly limit: 5% left · resets at Dec 28 9:05 AM · /status',
+]) {
+  const right = ' '.repeat(180) + status
+  for (const [place, lines] of [
+    ['below the banner', [astraLimit, status]],
+    ['right-aligned below the banner', [astraLimit, right]],
+    ['between blank rows below the banner', [astraLimit, '', right, '']],
+    ['on the banner row', [astraLimit + '     ' + status]],
+    ['above the banner', [status, astraLimit]],
+    ['right-aligned above the banner', [right, astraLimit]],
+    ['between blank rows above the banner', ['', right, '', astraLimit]],
+  ] as const) {
+    test('Codex usage status ' + place + ': ' + status, () => {
+      assert.deepEqual(detect('codex', [...astraAbove, ...lines, ...astraBelow], astraStop), settled)
+    })
+  }
+}
+
+for (const [name, above] of [
+  ['prompt', ['› ' + usageStatus, '']],
+  ['tool output', ['• Ran codex-status', '  └ ' + usageStatus]],
+  ['separated tool output', ['• Ran codex-status', '  └ ' + usageStatus, '']],
+] as const) {
+  test('a Codex usage status as the whole ' + name + ' keeps the banner recognized', () => {
+    const limit = detect('codex', [...above, codexStop, ...codexIdle], start)
+    assert.ok(typeof limit !== 'string')
+    assert.equal(limit.strong, true)
+  })
+}
+
+test('a Codex usage status that appears after the stop does not block delivery', async () => {
+  const f = await setup()
+  f.lines(...codexTool, codexStop, ...codexIdle)
+  await f.emit()
+  f.lines(...codexTool, codexStop + '   ' + usageStatus, ...codexIdle)
+  await tick(hour)
+  assert.equal(f.sends().length, 1)
+})
+
+for (const [name, lines, reason] of [
+  ['prose above the status', ['› explain', '• The CLI prints:', usageStatus, codexStop], 'quoted_banner'],
+  ['prose above the banner', ['› explain', '• The CLI prints:', codexStop, usageStatus], 'quoted_banner'],
+  ['an indented banner', ['› explain', usageStatus, '  ' + codexStop, usageStatus], 'quoted_banner'],
+  ['tool output', ['• Ran cat log', '  └ first', '    ' + codexStop, usageStatus], 'quoted_banner'],
+  ['no banner', ['› go', '', usageStatus], 'banner_unrecognized'],
+  ...[
+    '⚠ 5h limit: 3% left',
+    '⚠ 5h limit: 3% left · resets at 12:18 PM',
+    '⚠ 5h limit: 3% left · resets at noon · /status',
+    '⚠ 5h limit: 3% used · resets at 12:18 PM · /status',
+    '⚠ disk limit: 3% left · resets at 12:18 PM · /status',
+    '5h limit: 3% left · resets at 12:18 PM · /status',
+    '• ' + usageStatus,
+    usageStatus + ' for details',
+    '⚠ Something else happened',
+  ].map((other) => ['another row ' + other, ['› go', '', codexStop, other], 'banner_unrecognized'] as const),
+] as const) {
+  test('Codex usage status never authorizes ' + name, () => {
+    assert.equal(detect('codex', [...lines, ...codexIdle], start), reason)
+  })
+}
+for (const [name, idle] of [
+  ['on the prompt row', ['› ' + usageStatus, '? for shortcuts']],
+  ['padded on the prompt row', ['›     ' + usageStatus, '? for shortcuts']],
+  ['below the prompt', ['›', usageStatus, '? for shortcuts']],
+] as const) {
+  test('Codex usage status ' + name + ' counts as typed text', () => {
+    assert.equal(detect('codex', [codexStop, ...idle], start), 'layout_unrecognized')
+  })
+}
+
+const undrawn = [...codexTool, ...codexIdle]
+const unfinished = [...codexTool, codexStop]
+for (const [name, first] of [
+  ['banner', undrawn],
+  ['footer', unfinished],
+  ['screen', ['']],
+] as const) {
+  test('a ' + name + ' that is drawn late still schedules the resume', async () => {
+    const f = await setup()
+    f.lines(...first)
+    const stop = f.begin()
+    await tick(3000)
+    assert.equal(f.worker.logs.length, 0)
+    f.lines(...codexTool, codexStop, ...codexIdle)
+    await tick(2000)
+    await stop
+    assert.equal(f.worker.logs.length, 0)
+    await tick(hour)
+    assert.equal(f.sends().length, 1)
+  })
+}
+test('a screen without a limit is reread for five seconds and logged once', async () => {
+  const f = await setup()
+  f.lines(...undrawn)
+  const stop = f.begin()
+  await tick(4999)
+  assert.equal(f.worker.logs.length, 0)
+  await tick(1)
+  await stop
+  assert.equal(f.worker.logs.filter((line) => line.includes('Resume skipped')).length, 1)
+  assert.ok(f.worker.logs.some((line) => line.includes('codex banner_unrecognized')))
+  const reads = f.host.callsOf('terminal.read').length
+  assert.ok(reads > 2 && reads < 10)
+  assert.equal(timers.size, 0)
+  await tick(minute)
+  assert.equal(f.host.callsOf('terminal.read').length, reads)
+})
+test('a reopened session that is still being reread keeps its scheduled resume', async () => {
+  const f = await setup()
+  f.lines(...codexTool, codexStop, ...codexIdle)
+  await f.emit()
+  f.agents()
+  const lock = gate()
+  f.after(async (method) => {
+    if (method === 'agent.resume') await lock.wait
+  })
+  await tick(hour)
+  assert.equal(f.launches().length, 1)
+  f.agents({ ...row, terminalId: 'new', stateStartedAt: now })
+  f.lines(...undrawn)
+  const stop = f.begin({ terminalId: 'new', paneKey: 'new', sessionId: undefined, receivedAt: now })
+  await tick(100)
+  f.lines(...codexTool, codexStop, ...codexIdle)
+  lock.release()
+  await tick(5000)
+  await stop
+  assert.equal(f.sends().length, 1)
+})
+test('rereading stops at a quoted banner', async () => {
+  const f = await setup()
+  f.lines(...undrawn)
+  const stop = f.begin()
+  await tick(0)
+  f.lines('› explain', '• The message is:', codexStop, ...codexIdle)
+  await tick(1000)
+  await stop
+  assert.ok(f.worker.logs.some((line) => line.includes('codex quoted_banner')))
+  assert.equal(timers.size, 0)
+})
+for (const [name, patch] of [
+  ['session', { sessionId: 'other' }],
+  ['agent', { agent: 'claude' }],
+  ['state', { state: 'working' }],
+  ['stop', { stateStartedAt: start - 2001 }],
+] as const) {
+  test('a changed ' + name + ' ends the rereads', async () => {
+    const f = await setup()
+    f.lines(...undrawn)
+    const stop = f.begin()
+    await tick(0)
+    const reads = f.host.callsOf('terminal.read').length
+    f.agents({ ...row, ...patch })
+    f.lines(...codexTool, codexStop, ...codexIdle)
+    await tick(5000)
+    await stop
+    assert.equal(f.host.callsOf('terminal.read').length, reads)
+    assert.equal(timers.size, 0)
+    assert.deepEqual(f.worker.logs, [])
+  })
+}
+test('a session that starts working ends the rereads', async () => {
+  const f = await setup()
+  f.lines(...undrawn)
+  const stop = f.begin()
+  await tick(500)
+  const reads = f.host.callsOf('terminal.read').length
+  await f.emit({ state: 'working', receivedAt: now })
+  await stop
+  assert.equal(timers.size, 0)
+  await tick(5000)
+  assert.equal(f.host.callsOf('terminal.read').length, reads)
+})
