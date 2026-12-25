@@ -45,6 +45,7 @@ const drift = 2000
 const sameStop = (a: number, b: number) => Math.abs(a - b) <= drift
 // Orca's plugin API reports a failed turn as `done`; its sidebar calls the same stop `failed`.
 const idle = (state: string) => state === 'done' || state === 'failed'
+const failedState = (state: string | undefined) => state === 'failed'
 
 function refusal(error: unknown) {
   if (!record(error)) return
@@ -560,6 +561,7 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
       run.session = sessionId
       let lines = await read(terminalId)
       let limit = detect(agent, lines, createdAt)
+      let failed = failedState(row.state)
       for (const delay of [300, 700, 1000, 1500, 1500]) {
         const blank = !lines.some((line) => line.trim())
         if (!blank && limit !== 'banner_unrecognized' && limit !== 'footer_unrecognized') break
@@ -574,11 +576,19 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
           !idle(same[0].state)
         )
           return
+        if (failedState(same[0].state)) failed = true
         lines = await read(terminalId)
         limit = detect(agent, lines, createdAt)
       }
       if (signal.aborted) return
-      function skip(reason: DetectionSkip | 'quota_unconfirmed' | 'quota_available') {
+      function skip(
+        reason:
+          | DetectionSkip
+          | 'quota_unconfirmed'
+          | 'quota_available'
+          | 'retry_limit_reached'
+          | 'wait_exceeded',
+      ) {
         const message = 'Resume skipped: ' + agent + ' ' + reason
         const now = Date.now()
         const last = lastSkip.get(message)
@@ -586,7 +596,23 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
         lastSkip.set(message, now)
         orca.log(message)
       }
-      if (typeof limit === 'string') return skip(limit)
+      if (typeof limit === 'string') {
+        if (
+          (limit === 'banner_unrecognized' || limit === 'quoted_banner') &&
+          !failedState(event.state) &&
+          !failedState(event.mainAgent?.state) &&
+          !failed &&
+          event.mainAgent?.outcome !== 'failure'
+        ) {
+          const name = scope({ workspaceId, agent, sessionId })
+          const budget = budgets.get(name)
+          if (budget && !delivering.has(name) && event.receivedAt >= budget.expires - day) {
+            budgets.delete(name)
+            await save()
+          }
+        }
+        return skip(limit)
+      }
       const local =
         (workspace.hostId === 'local' || workspace.hostId === null) &&
         !/^[\\/]{2}wsl[.$]/i.test(workspace.path)
@@ -614,7 +640,23 @@ async function start(orca: OrcaWorkerApi, quota: typeof lookup) {
         createdAt,
         due,
       }
-      if (!eligible(job)) return
+      if (!eligible(job)) {
+        const now = Date.now()
+        const deadline = job.createdAt + config.wait
+        const budget = budgets.get(scope(job))
+        const count = budget && budget.expires > now ? budget.count : 0
+        if (
+          config.enabled &&
+          config.prompt &&
+          job.createdAt <= now &&
+          job.stateStartedAt > settledThrough(job)
+        ) {
+          if (count >= config.retries) return skip('retry_limit_reached')
+          if (!Number.isSafeInteger(job.due) || job.due >= 8.64e15 || job.due >= deadline || now >= deadline)
+            return skip('wait_exceeded')
+        }
+        return
+      }
       run.pending = job
       if ((await save()) && !signal.aborted) {
         scheduled = true
