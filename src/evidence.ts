@@ -68,10 +68,10 @@ const codexCollapsedTool = /^ {4}[▸⌕] \S/
 const codexUsageWarning =
   /^⚠ Heads up, you have less than \d+% of your [\w-]+ limit left\. Run \/status for a breakdown\.$/
 const codexUsageStatus =
-  /(?:^\s*|(?<=[^\s›└])\s+)⚠ (?:\d+[hm]|daily|weekly|monthly|annual|(?:secondary )?usage) limit: \d{1,3}% left · resets at (?:[A-Z][a-z]{2} \d{1,2}(?:(?:st|nd|rd|th)?, \d{4})? (?:at )?)?\d{1,2}:[0-5]\d [AP]M · \/status\s*$/
+  /(?:^\s*|(?<=[^\s›└])\s+)⚠ (?:\d+[hm]|daily|weekly|monthly|annual|(?:secondary )?usage) limit: \d{1,3}% left · resets at (?:(?:[A-Z][a-z]{2} \d{1,2}(?:(?:st|nd|rd|th)?, \d{4})? (?:at )?)?\d{1,2}:[0-5]\d [AP]M|\d{1,2}:[0-5]\d [AP]M on (?:\d{1,2}(?:st|nd|rd|th)? [A-Z][a-z]{2}|[A-Z][a-z]{2} \d{1,2}(?:st|nd|rd|th)?)(?:,? \d{4})?) · \/status\s*$/
 const summary = /^[✻✽✶✳✢·] \p{L}+ for (?:\d+[hms] ){0,2}\d+[hms](?: · done [\p{L}\d\s,:.]+)?$/iu
 const unsafe =
-  /^(?:➜|[$%#](?:\s|$))|allow command|approve|do you (?:want|trust)|proceed\?|esc to (?:cancel|interrupt)|\[y\/n\]/i
+  /^(?:➜|[$%#](?:\s|$))|allow command|\bapprove\b|do you (?:want|trust)|proceed\?|esc to (?:cancel|interrupt)|\[y\/n\]/i
 const separator = /^[─━]{4,}$/
 // A percentage such as `26%` is the only prompt character a status line may put before a space.
 const statusShell = /^[>─━]|[➜❯›]|[$#>](?:\s|$)|(?<!(?<![\w~/.-])[\d.]+)%(?:\s|$)/
